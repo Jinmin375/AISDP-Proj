@@ -1,0 +1,99 @@
+# =====================================================================
+# config1.yaml  -  every tunable value for machine_learning_1.py lives here.
+# Model: HistGradientBoostingClassifier (one model), tuned with Optuna.
+# Change a number here, re-run, and nothing in the Python code needs editing.
+# (The config is copied into the Docker image, so rebuild after editing:
+#  docker compose up --build machine_learning_1)
+# =====================================================================
+
+paths:
+  data_path: data/clean_machine_readings.csv   # cleaned dataset (relative to where you run the script)
+  output_dir: outputs                          # model, metrics and charts are written here
+
+data:
+  target: maintenance_required                 # the class we predict (0 = no, 1 = yes)
+  features:                                    # all candidate columns
+    - temperature
+    - vibration
+    - humidity
+    - pressure
+    - energy_consumption
+  abs_columns: []                              # columns to take abs() of. Use [vibration] on the RAW file;
+                                               # the cleaned file already has positive vibration.
+  drop_duplicates: true
+  # Machines that have ALREADY failed (machine_status == 2) always need maintenance and look
+  # identical to healthy machines in every sensor, so no model can learn them from sensors.
+  # true  = train/evaluate only on machines that have not failed yet (honest early-warning score)
+  # false = keep every row (the score is then capped by the unpredictable failed rows)
+  filter_failed_machines: true
+  status_column: machine_status
+  failed_status_value: 2
+
+# ---------------------------------------------------------------------
+# QUICK SWITCH - the 3 sensors with (almost) no effect on maintenance.
+# Permutation importance scores humidity, pressure and energy_consumption at ~0.
+#   true  = remove them before training (the model uses temperature + vibration only)
+#   false = keep every column listed in data.features
+# The importance chart/CSV always ranks ALL columns, so you can see why they are dropped.
+# ---------------------------------------------------------------------
+feature_selection:
+  drop_low_impact_sensors: true
+  low_impact_sensors:
+    - humidity
+    - pressure
+    - energy_consumption
+
+split:
+  test_size: 0.2                               # share of rows held out for the final test
+  random_state: 42
+
+feature_importance:
+  enabled: true                                # measure and save the importance of every column
+  apply_filter: false                          # true = ALSO drop any column whose importance is below
+                                               #        min_importance, automatically. (With true, the switch
+                                               #        above can no longer bring weak columns back.)
+  scoring: average_precision                   # metric that permutation importance measures
+  validation_size: 0.25                        # part of the TRAIN set used to measure importance
+  n_repeats: 10                                # how many times each column is shuffled
+  min_importance: 0.001                        # used only when apply_filter is true
+  min_features: 2                              # used only when apply_filter is true: always keep at least this many
+
+# Fixed (not tuned) settings of the gradient boosting model
+model:
+  hist_gradient_boosting:
+    early_stopping: false                      # so Optuna's max_iter is really used
+    random_state: 42
+
+optuna:
+  n_trials: 30                                 # more trials = better search but slower
+  timeout_seconds: null                        # e.g. 600 to stop after 10 minutes; null = no limit
+  cv_folds: 5                                  # stratified folds used inside each trial
+  seed: 42
+  n_jobs: 1                                    # CV parallelism (HistGradientBoosting already uses all cores)
+  log_level: WARNING                           # Optuna's own console noise: DEBUG / INFO / WARNING
+  # Optimising recall alone is trivial (flag every row => recall 1.0), so the objective is
+  #   score = recall - penalty_weight * max(0, min_precision - precision)
+  # i.e. "catch as many failures as possible while keeping precision above min_precision".
+  objective:
+    min_precision: 0.90                        # raise (e.g. 0.95) for fewer false alarms; recall is capped by the data anyway
+    penalty_weight: 5.0
+  threshold:                                   # decision threshold is tuned too
+    low: 0.10
+    high: 0.90
+  search_space:                                # HistGradientBoosting hyper-parameters
+    learning_rate: {low: 0.02, high: 0.3, log: true}
+    max_iter: {low: 100, high: 300}
+    max_leaf_nodes: {low: 8, high: 64}
+    max_depth: {low: 2, high: 10}
+    min_samples_leaf: {low: 10, high: 200}
+    l2_regularization: {low: 0.000001, high: 10.0, log: true}
+    class_weight: [null, balanced]
+
+# Progress shown in the console / docker logs while it runs
+progress:
+  heartbeat_seconds: 30                        # print a "still working" line every N seconds (0 = off)
+  log_every_n_trials: 1                        # print an Optuna progress line every N trials
+
+output:
+  save_models: true
+  figure_dpi: 130
