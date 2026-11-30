@@ -1,0 +1,19 @@
+# Python packages for the pipeline (installed by Docker with: pip install -r requirements3.txt)
+# Lower bounds only, so pip picks versions that work with the Python version in use.
+
+# --- data handling and modelling (pipeline) ---
+numpy>=1.24
+pandas>=2.0
+scikit-learn>=1.3
+PyYAML>=6.0
+joblib>=1.3
+
+# --- charts and statistics (feature-importance chart, eda.ipynb) ---
+matplotlib>=3.7
+seaborn>=0.12
+scipy>=1.10
+
+# --- PyTorch (only for the .pt export) ---
+# The extra index gives the smaller CPU-only build on Linux/Docker. Remove that line if it is blocked.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.0

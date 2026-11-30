@@ -13,6 +13,8 @@ services:
     build:
       context: .
       dockerfile: src/machine_learning_3/Dockerfile
+    volumes:
+      - ./saved_model:/app/saved_model
 
   eda:
     build:

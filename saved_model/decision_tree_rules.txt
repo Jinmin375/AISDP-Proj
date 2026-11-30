@@ -1,0 +1,31 @@
+|--- temperature <= 90.01
+|   |--- vibration <= 79.99
+|   |   |--- temperature <= 75.45
+|   |   |   |--- temperature <= 74.98
+|   |   |   |   |--- temperature <= 40.18
+|   |   |   |   |   |--- class: 0
+|   |   |   |   |--- temperature >  40.18
+|   |   |   |   |   |--- class: 0
+|   |   |   |--- temperature >  74.98
+|   |   |   |   |--- temperature <= 75.08
+|   |   |   |   |   |--- class: 0
+|   |   |   |   |--- temperature >  75.08
+|   |   |   |   |   |--- class: 0
+|   |   |--- temperature >  75.45
+|   |   |   |--- temperature <= 78.83
+|   |   |   |   |--- vibration <= 67.94
+|   |   |   |   |   |--- class: 0
+|   |   |   |   |--- vibration >  67.94
+|   |   |   |   |   |--- class: 0
+|   |   |   |--- temperature >  78.83
+|   |   |   |   |--- humidity <= 42.32
+|   |   |   |   |   |--- class: 0
+|   |   |   |   |--- humidity >  42.32
+|   |   |   |   |   |--- class: 0
+|   |--- vibration >  79.99
+|   |   |--- vibration <= 80.02
+|   |   |   |--- class: 1
+|   |   |--- vibration >  80.02
+|   |   |   |--- class: 1
+|--- temperature >  90.01
+|   |--- class: 1

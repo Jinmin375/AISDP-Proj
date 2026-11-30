@@ -1,0 +1,50 @@
+{
+  "best_params": {
+    "class_weight": null,
+    "criterion": "gini",
+    "max_depth": 5,
+    "min_samples_leaf": 5
+  },
+  "cv_score": 0.5785,
+  "test_metrics": {
+    "recall": 0.3998,
+    "precision": 0.9994,
+    "f1": 0.5712,
+    "true_negatives": 16060,
+    "false_positives": 1,
+    "false_negatives": 2364,
+    "true_positives": 1575,
+    "pr_auc": 0.5708
+  },
+  "feature_importance": {
+    "tree_importance": {
+      "temperature": 0.7115,
+      "vibration": 0.2883,
+      "humidity": 0.0002,
+      "pressure": 0.0,
+      "energy_consumption": 0.0
+    },
+    "permutation_importance": {
+      "temperature": {
+        "mean": 0.3415,
+        "std": 0.0045
+      },
+      "vibration": {
+        "mean": 0.1251,
+        "std": 0.0021
+      },
+      "humidity": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "pressure": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "energy_consumption": {
+        "mean": 0.0,
+        "std": 0.0
+      }
+    }
+  }
+}

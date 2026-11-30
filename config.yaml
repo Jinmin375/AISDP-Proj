@@ -27,3 +27,35 @@ preprocessing:
 
   # Strategy used to fill missing temperature values ("median" or "mean").
   impute_strategy: median
+
+# ---------------------------------------------------------------------------
+# Decision Tree model — used by src/machine_learning_3/machine_learning_3.py
+# (each teammate keeps their own section so edits do not clash)
+# ---------------------------------------------------------------------------
+decision_tree:
+  test_size: 0.2            # share of rows held out for the final test
+  random_state: 42
+  # Columns the model must NOT use (they are removed before training).
+  exclude_columns:
+    - predicted_remaining_life
+    - machine_status
+  engineer_flags: false     # false = the 5 raw sensors only; true = also add temp_missing, temp_over_90, vibration_over_80
+  cv_folds: 5               # stratified folds used while tuning
+  tuning:
+    enabled: true           # false = train once with `defaults` below
+    scoring: f1             # metric to optimise: f1, recall, precision or average_precision
+    param_grid:
+      max_depth: [3, 4, 5, 6, 8, 10]
+      min_samples_leaf: [1, 5, 20, 50]
+      criterion: [gini, entropy]
+      class_weight: [null, balanced]
+  defaults:
+    max_depth: 5
+    min_samples_leaf: 20
+    criterion: gini
+    class_weight: balanced
+  importance:
+    scoring: f1             # score used to measure the drop when a column is shuffled
+    n_repeats: 10           # how many times each column is shuffled
+  export_pt: true           # also save the tree as a PyTorch .pt file (needs torch)
+  output_dir: saved_model
