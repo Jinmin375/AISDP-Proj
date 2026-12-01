@@ -9,14 +9,16 @@ Why a Decision Tree (see README):
   * It is the building block of Random Forest, so it shows what ensembling adds.
 
 This version deliberately does NOT use `predicted_remaining_life` or `machine_status`
-(see `model.exclude_columns` in config_decision_tree.yaml): the tree learns from the
+(see `decision_tree.exclude_columns` in config.yaml): the tree learns from the
 live sensor readings only, and every row (including machines already in failure) is kept.
 
 What it does:
   1. loads the cleaned data and drops the excluded columns
   2. makes a stratified train/test split
-  3. tunes a Decision Tree with stratified cross-validation (GridSearchCV)
-  4. evaluates it on the held-out test set (recall, precision, F1, PR-AUC)
+  3. tunes a Decision Tree with stratified cross-validation (grid search or random search)
+     and saves a table of every combination that was tried
+  4. evaluates it on the held-out test set (recall, precision, F1, PR-AUC), and also over many
+     different splits (repeated cross-validation) to show the result is stable
   5. measures which features matter most (tree importance + permutation importance)
   6. saves the model (.joblib and a PyTorch .pt export), metrics, learned rules and a
      feature-importance chart
@@ -26,9 +28,8 @@ Run from the project folder (the one that contains config.yaml):
     python src/machine_learning_3/machine_learning_3.py
     python src/machine_learning_3/machine_learning_3.py --no-tune     # skip tuning
 
-Settings come from two files, so teammates do not have to edit the same file:
-  * config.yaml                - shared (data paths, thresholds, imputation)
-  * config_decision_tree.yaml  - this model only (split, tuning grid, excluded columns)
+All settings are in config.yaml: the shared sections (data, preprocessing) and this model's
+own `decision_tree:` section (split, excluded columns, tuning grid, importance, export).
 
 Packages are listed in requirements.txt (nothing is installed from inside this file).
 """
@@ -36,6 +37,7 @@ Packages are listed in requirements.txt (nothing is installed from inside this f
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -53,20 +55,53 @@ matplotlib.use("Agg")  # draw charts to files; works without a screen (e.g. in D
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
+    fbeta_score,
+    make_scorer,
     precision_score,
     recall_score,
 )
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.model_selection import (
+    GridSearchCV,
+    RandomizedSearchCV,
+    RepeatedStratifiedKFold,
+    StratifiedKFold,
+    cross_validate,
+    train_test_split,
+)
 from sklearn.pipeline import Pipeline
+from sklearn.model_selection import ParameterGrid
 from sklearn.tree import DecisionTreeClassifier, export_text
+from tqdm import tqdm
 
 from preprocessing import load_config, load_data
+
+# Name of this model's section in config.yaml (each teammate uses their own section name).
+CONFIG_SECTION = "decision_tree"
+
+
+@contextlib.contextmanager
+def progress_bar(total: int, description: str):
+    """Show a progress bar while scikit-learn runs its jobs in parallel (joblib)."""
+    bar = tqdm(total=total, desc=description, unit="fit", mininterval=1.0)
+
+    class BarCallback(joblib.parallel.BatchCompletionCallBack):
+        def __call__(self, *args, **kwargs):
+            bar.update(n=self.batch_size)
+            return super().__call__(*args, **kwargs)
+
+    original = joblib.parallel.BatchCompletionCallBack
+    joblib.parallel.BatchCompletionCallBack = BarCallback
+    try:
+        yield bar
+    finally:
+        joblib.parallel.BatchCompletionCallBack = original
+        bar.close()
 
 
 class SensorFeatureEngineer(BaseEstimator, TransformerMixin):
@@ -75,7 +110,7 @@ class SensorFeatureEngineer(BaseEstimator, TransformerMixin):
 
     Same idea as FeatureEngineer in preprocessing.py, but it does not need
     predicted_remaining_life, so it still works when that column is excluded.
-    The flags are switched on or off with `model.engineer_flags` in config_decision_tree.yaml;
+    The flags are switched on or off with `decision_tree.engineer_flags` in config.yaml;
     with flags off, the model sees only the raw sensor columns.
     """
 
@@ -96,7 +131,7 @@ class SensorFeatureEngineer(BaseEstimator, TransformerMixin):
         t = self.config["preprocessing"]["thresholds"]
         X = X.copy()
 
-        if self.config["model"].get("engineer_flags", True):
+        if self.config[CONFIG_SECTION].get("engineer_flags", True):
             # Flags are built BEFORE filling, so a missing temperature never counts as "too hot".
             X["temp_missing"] = X["temperature"].isna().astype(int)
             X["temp_over_90"] = (X["temperature"] > t["temperature_high"]).astype(int)
@@ -159,15 +194,30 @@ class DecisionTreeTrainer:
 
     def __init__(self, config: dict):
         self.config = config
-        self.model_cfg = config["model"]
+        self.model_cfg = config[CONFIG_SECTION]
         self.target = config["data"]["target"]
         self.seed = self.model_cfg["random_state"]
         self.pipeline_: Pipeline | None = None
+
+    @staticmethod
+    def get_scoring(name: str):
+        """Scoring name for sklearn. 'f2' is F-beta with beta=2: recall counts twice as much as precision."""
+        return make_scorer(fbeta_score, beta=2) if name == "f2" else name
 
     # ---------- data ----------
     def load_split_data(self):
         """Read the clean CSV, drop the excluded columns and make a stratified split."""
         df = load_data(self.config["data"]["clean_path"])
+
+        # Optional: leave out machines that have already failed (machine_status == 2), as the
+        # team's preprocessing does. They look normal on every sensor, so they are hard to predict.
+        if self.model_cfg.get("drop_failed_machines", False):
+            failed_value = self.config["preprocessing"]["failed_status_value"]
+            before = len(df)
+            df = df[df["machine_status"] != failed_value].reset_index(drop=True)
+            print(f"Removed {before - len(df):,} already-failed machines "
+                  f"(machine_status == {failed_value}); {len(df):,} rows left")
+
         excluded = [c for c in self.model_cfg["exclude_columns"] if c in df.columns]
 
         X = df.drop(columns=[self.target] + excluded)
@@ -192,17 +242,49 @@ class DecisionTreeTrainer:
     def fit(self, X_train, y_train, tune: bool = True) -> dict:
         """Train the tree, tuning hyperparameters with stratified cross-validation."""
         tuning = self.model_cfg["tuning"]
+        self.tuning_table_ = None
         if tune and tuning["enabled"]:
             grid = {f"tree__{name}": values for name, values in tuning["param_grid"].items()}
             cv = StratifiedKFold(self.model_cfg["cv_folds"], shuffle=True, random_state=self.seed)
-            search = GridSearchCV(
-                self.build_pipeline(), grid, scoring=tuning["scoring"], cv=cv, n_jobs=-1
-            )
-            search.fit(X_train, y_train)
+            # Score every combination on several metrics so the results table is informative;
+            # the one named in the config ("selected") decides which combination wins.
+            scorers = {"selected": self.get_scoring(tuning["scoring"]),
+                       "recall": "recall", "precision": "precision", "f1": "f1"}
+            common = dict(scoring=scorers, refit="selected", cv=cv, n_jobs=-1)
+            if tuning.get("search", "grid") == "random":
+                # Tries n_iter random combinations: much faster than a full grid when there are many settings.
+                search = RandomizedSearchCV(
+                    self.build_pipeline(), grid, n_iter=tuning["n_iter"], random_state=self.seed, **common
+                )
+            else:
+                search = GridSearchCV(self.build_pipeline(), grid, **common)
+            n_candidates = (tuning["n_iter"] if tuning.get("search", "grid") == "random"
+                            else len(ParameterGrid(grid)))
+            with progress_bar(n_candidates * self.model_cfg["cv_folds"], "Tuning"):
+                search.fit(X_train, y_train)
             self.pipeline_ = search.best_estimator_
+
+            # One readable row per combination that was tried, best first (for the README).
+            res = search.cv_results_
+            table = pd.DataFrame(res["params"]).rename(columns=lambda c: c.replace("tree__", ""))
+            # Show settings as plain text: None -> "none" (not an empty cell), 10.0 -> 10.
+            def tidy(v):
+                if v is None or (isinstance(v, float) and np.isnan(v)):
+                    return "none"
+                return int(v) if isinstance(v, float) and v.is_integer() else v
+            table = table.astype(object).apply(lambda col: col.map(tidy))
+            table.insert(0, "rank", res["rank_test_selected"])
+            for metric in ("recall", "precision", "f1"):
+                table[f"{metric}_mean"] = res[f"mean_test_{metric}"].round(4)
+                table[f"{metric}_std"] = res[f"std_test_{metric}"].round(4)
+            table["fit_time_sec"] = res["mean_fit_time"].round(3)
+            self.tuning_table_ = table.sort_values(["rank", "recall_mean"], ascending=[True, False]).reset_index(drop=True)
+
             best = {k.replace("tree__", ""): v for k, v in search.best_params_.items()}
-            print(f"Best parameters ({tuning['scoring']} = {search.best_score_:.4f}): {best}")
-            return {"best_params": best, "cv_score": round(float(search.best_score_), 4)}
+            print(f"Tried {len(self.tuning_table_)} combinations. "
+                  f"Best parameters ({tuning['scoring']} = {search.best_score_:.4f}): {best}")
+            return {"best_params": best, "cv_score": round(float(search.best_score_), 4),
+                    "combinations_tried": int(len(self.tuning_table_))}
 
         params = self.model_cfg["defaults"]
         self.pipeline_ = self.build_pipeline(**params).fit(X_train, y_train)
@@ -215,6 +297,27 @@ class DecisionTreeTrainer:
         pred = self.pipeline_.predict(X_test)
         score = self.pipeline_.predict_proba(X_test)[:, 1]
         return compute_metrics(y_test, pred, score)
+
+    def repeated_cv(self, X, y) -> dict:
+        """
+        Re-test the chosen settings on many different train/test splits.
+
+        One test split can be lucky or unlucky. Averaging over several splits shows how stable
+        the recall really is (mean +/- standard deviation).
+        """
+        cfg = self.model_cfg.get("repeated_cv", {})
+        if not cfg.get("enabled", False):
+            return {}
+        cv = RepeatedStratifiedKFold(n_splits=cfg["n_splits"], n_repeats=cfg["n_repeats"], random_state=self.seed)
+        with progress_bar(cfg["n_splits"] * cfg["n_repeats"], "Repeated cross-validation"):
+            scores = cross_validate(clone(self.pipeline_), X, y, cv=cv, n_jobs=-1,
+                                    scoring=["recall", "precision", "f1"])
+        result = {m: {"mean": round(float(scores[f"test_{m}"].mean()), 4),
+                      "std": round(float(scores[f"test_{m}"].std()), 4)} for m in ("recall", "precision", "f1")}
+        print(f"\nRepeated cross-validation ({cfg['n_splits']} folds x {cfg['n_repeats']} repeats):")
+        for m, v in result.items():
+            print(f"  {m}: {v['mean']:.4f} +/- {v['std']:.4f}")
+        return result
 
     # ---------- feature importance ----------
     def feature_importance(self, X_test, y_test) -> dict:
@@ -233,7 +336,7 @@ class DecisionTreeTrainer:
 
         cfg = self.model_cfg["importance"]
         result = permutation_importance(
-            self.pipeline_, X_test, y_test, scoring=cfg["scoring"],
+            self.pipeline_, X_test, y_test, scoring=self.get_scoring(cfg["scoring"]),
             n_repeats=cfg["n_repeats"], random_state=self.seed, n_jobs=-1,
         )
         perm = pd.DataFrame(
@@ -332,6 +435,9 @@ class DecisionTreeTrainer:
         joblib.dump(self.pipeline_, out_dir / "decision_tree.joblib")
         (out_dir / "decision_tree_metrics.json").write_text(json.dumps(results, indent=2))
         (out_dir / "decision_tree_rules.txt").write_text(rules)
+        if getattr(self, "tuning_table_", None) is not None:
+            self.tuning_table_.to_csv(out_dir / "decision_tree_tuning_results.csv", index=False,
+                                        encoding="utf-8-sig")
         self.plot_importance(importance, out_dir / "decision_tree_feature_importance.png")
         if self.model_cfg.get("export_pt", True):
             pt_path = out_dir / "decision_tree.pt"
@@ -342,14 +448,11 @@ class DecisionTreeTrainer:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train the Decision Tree model.")
-    parser.add_argument("--config", default="config.yaml", help="Shared YAML config file.")
-    parser.add_argument("--model-config", default="config_decision_tree.yaml",
-                        help="YAML file with this model's own settings.")
+    parser.add_argument("--config", default="config.yaml", help="Path to the YAML config file.")
     parser.add_argument("--no-tune", action="store_true", help="Skip tuning, use config defaults.")
     args = parser.parse_args()
 
-    # Shared settings first, then this model's own "model:" section on top.
-    config = {**load_config(args.config), **load_config(args.model_config)}
+    config = load_config(args.config)
     trainer = DecisionTreeTrainer(config)
     X_train, X_test, y_train, y_test = trainer.load_split_data()
     print(f"Train rows: {len(X_train):,}   Test rows: {len(X_test):,}")
@@ -358,6 +461,8 @@ def main() -> None:
     results["test_metrics"] = trainer.evaluate(X_test, y_test)
     print("\nTest metrics\n  " + "  ".join(f"{k}={v}" for k, v in results["test_metrics"].items()))
 
+    results["repeated_cv"] = trainer.repeated_cv(pd.concat([X_train, X_test]), pd.concat([y_train, y_test]))
+
     importance = trainer.feature_importance(X_test, y_test)
     results["feature_importance"] = {
         "tree_importance": importance["tree_importance"],
@@ -365,7 +470,7 @@ def main() -> None:
     }
 
     out_dir = trainer.save(results, trainer.tree_rules(X_train), importance, X_train, X_test)
-    print(f"\nSaved model (.joblib and .pt), metrics, tree rules and importance chart to {out_dir}/")
+    print(f"\nSaved model (.joblib and .pt), metrics, tuning table, tree rules and importance chart to {out_dir}/")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 FROM python:3.11-slim
 WORKDIR /app
+ENV PYTHONUNBUFFERED=1
 
 # Install packages first so Docker can cache this layer
-COPY src/machine_learning_3/requirements3.txt .
+COPY requirements3.txt .
 RUN pip install --no-cache-dir -r requirements3.txt
 
 # Pipeline code, settings and data
