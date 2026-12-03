@@ -1,51 +1,54 @@
 {
   "best_params": {
     "class_weight": null,
-    "criterion": "gini",
+    "criterion": "entropy",
     "max_depth": 5,
-    "min_samples_leaf": 5
+    "min_samples_leaf": 1
   },
-  "cv_score": 0.8508,
+  "cv_score": 0.8509,
   "combinations_tried": 12,
   "test_metrics": {
     "recall": 0.7516,
-    "precision": 0.9993,
-    "f1": 0.8579,
-    "true_negatives": 16060,
-    "false_positives": 1,
+    "precision": 1.0,
+    "f1": 0.8582,
+    "true_negatives": 16061,
+    "false_positives": 0,
     "false_negatives": 479,
     "true_positives": 1449,
-    "pr_auc": 0.8128
+    "pr_auc": 0.815
   },
   "repeated_cv": {
     "recall": {
-      "mean": 0.7424,
-      "std": 0.0091
+      "mean": 0.7426,
+      "std": 0.009
     },
     "precision": {
-      "mean": 0.9994,
+      "mean": 0.9997,
       "std": 0.0005
     },
     "f1": {
-      "mean": 0.8519,
+      "mean": 0.8521,
       "std": 0.006
     }
   },
   "feature_importance": {
     "tree_importance": {
-      "temperature": 0.7122,
-      "vibration": 0.2877,
-      "humidity": 0.0001,
+      "temperature": 0.6582,
+      "vibration": 0.3108,
+      "temp_missing": 0.0298,
+      "humidity": 0.0006,
+      "energy_consumption": 0.0005,
       "pressure": 0.0,
-      "energy_consumption": 0.0
+      "temp_over_90": 0.0,
+      "vibration_over_80": 0.0
     },
     "permutation_importance": {
       "temperature": {
-        "mean": 0.5607,
+        "mean": 0.561,
         "std": 0.0038
       },
       "vibration": {
-        "mean": 0.2176,
+        "mean": 0.2178,
         "std": 0.0019
       },
       "humidity": {

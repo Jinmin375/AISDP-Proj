@@ -1,0 +1,4 @@
+# Secrets - never commit these
+assistant_config.yaml
+.env
+__pycache__/

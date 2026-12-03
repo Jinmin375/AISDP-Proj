@@ -1,26 +1,26 @@
 |--- temperature <= 90.01
 |   |--- vibration <= 80.01
-|   |   |--- temperature <= 74.92
-|   |   |   |--- humidity <= 79.99
-|   |   |   |   |--- humidity <= 31.13
+|   |   |--- temp_missing <= 0.50
+|   |   |   |--- humidity <= 31.47
+|   |   |   |   |--- energy_consumption <= 0.99
 |   |   |   |   |   |--- class: 0
-|   |   |   |   |--- humidity >  31.13
+|   |   |   |   |--- energy_consumption >  0.99
 |   |   |   |   |   |--- class: 0
-|   |   |   |--- humidity >  79.99
-|   |   |   |   |--- vibration <= 53.99
+|   |   |   |--- humidity >  31.47
+|   |   |   |   |--- temperature <= 88.28
 |   |   |   |   |   |--- class: 0
-|   |   |   |   |--- vibration >  53.99
+|   |   |   |   |--- temperature >  88.28
 |   |   |   |   |   |--- class: 0
-|   |   |--- temperature >  74.92
-|   |   |   |--- temperature <= 75.08
-|   |   |   |   |--- vibration <= 79.85
+|   |   |--- temp_missing >  0.50
+|   |   |   |--- vibration <= 79.85
+|   |   |   |   |--- energy_consumption <= 4.45
 |   |   |   |   |   |--- class: 0
-|   |   |   |   |--- vibration >  79.85
+|   |   |   |   |--- energy_consumption >  4.45
+|   |   |   |   |   |--- class: 0
+|   |   |   |--- vibration >  79.85
+|   |   |   |   |--- humidity <= 69.99
 |   |   |   |   |   |--- class: 1
-|   |   |   |--- temperature >  75.08
-|   |   |   |   |--- temperature <= 89.99
-|   |   |   |   |   |--- class: 0
-|   |   |   |   |--- temperature >  89.99
+|   |   |   |   |--- humidity >  69.99
 |   |   |   |   |   |--- class: 0
 |   |--- vibration >  80.01
 |   |   |--- class: 1

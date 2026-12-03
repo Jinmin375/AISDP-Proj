@@ -8,12 +8,14 @@ Why a Decision Tree (see README):
     the thresholds found in the EDA.
   * It is the building block of Random Forest, so it shows what ensembling adds.
 
-This version deliberately does NOT use `predicted_remaining_life` or `machine_status`
-(see `decision_tree.exclude_columns` in config.yaml): the tree learns from the
-live sensor readings only, and every row (including machines already in failure) is kept.
+Data preparation is the team's own code in src/preprocessing.py (nothing is duplicated here):
+clean_data() takes the absolute value of vibration, removes machines already in failure (when
+`preprocessing.remove_failed_machines` is true) and keeps only the 5 sensor columns plus the
+target. FeatureEngineer then fills the missing temperature and adds the threshold flags, inside
+the model pipeline, so it learns the fill value from the training data only.
 
 What it does:
-  1. loads the cleaned data and drops the excluded columns
+  1. loads the raw readings and cleans them with the team's clean_data()
   2. makes a stratified train/test split
   3. tunes a Decision Tree with stratified cross-validation (grid search or random search)
      and saves a table of every combination that was tried
@@ -29,7 +31,7 @@ Run from the project folder (the one that contains config.yaml):
     python src/machine_learning_3/machine_learning_3.py --no-tune     # skip tuning
 
 All settings are in config.yaml: the shared sections (data, preprocessing) and this model's
-own `decision_tree:` section (split, excluded columns, tuning grid, importance, export).
+own `decision_tree:` section (split, tuning grid, importance, export).
 
 Packages are listed in requirements.txt (nothing is installed from inside this file).
 """
@@ -55,7 +57,7 @@ matplotlib.use("Agg")  # draw charts to files; works without a screen (e.g. in D
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.base import clone
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     average_precision_score,
@@ -79,7 +81,7 @@ from sklearn.model_selection import ParameterGrid
 from sklearn.tree import DecisionTreeClassifier, export_text
 from tqdm import tqdm
 
-from preprocessing import load_config, load_data
+from preprocessing import FeatureEngineer, clean_data, load_config, load_data
 
 # Name of this model's section in config.yaml (each teammate uses their own section name).
 CONFIG_SECTION = "decision_tree"
@@ -104,43 +106,6 @@ def progress_bar(total: int, description: str):
         bar.close()
 
 
-class SensorFeatureEngineer(BaseEstimator, TransformerMixin):
-    """
-    Fill missing temperature and (optionally) add threshold flags.
-
-    Same idea as FeatureEngineer in preprocessing.py, but it does not need
-    predicted_remaining_life, so it still works when that column is excluded.
-    The flags are switched on or off with `decision_tree.engineer_flags` in config.yaml;
-    with flags off, the model sees only the raw sensor columns.
-    """
-
-    def __init__(self, config: dict):
-        self.config = config
-
-    def fit(self, X: pd.DataFrame, y=None):
-        strategy = self.config["preprocessing"]["impute_strategy"]
-        if strategy not in ("median", "mean"):
-            raise ValueError(f"Unknown impute_strategy: {strategy!r} (use 'median' or 'mean')")
-        # Learned from the TRAINING data only, then reused on the test data.
-        self.temperature_fill_ = getattr(X["temperature"], strategy)()
-        return self
-
-    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        if not hasattr(self, "temperature_fill_"):
-            raise RuntimeError("SensorFeatureEngineer must be fitted before transform().")
-        t = self.config["preprocessing"]["thresholds"]
-        X = X.copy()
-
-        if self.config[CONFIG_SECTION].get("engineer_flags", True):
-            # Flags are built BEFORE filling, so a missing temperature never counts as "too hot".
-            X["temp_missing"] = X["temperature"].isna().astype(int)
-            X["temp_over_90"] = (X["temperature"] > t["temperature_high"]).astype(int)
-            X["vibration_over_80"] = (X["vibration"] > t["vibration_high"]).astype(int)
-
-        X["temperature"] = X["temperature"].fillna(self.temperature_fill_)
-        return X
-
-
 def compute_metrics(y_true, y_pred, y_score=None) -> dict:
     """Metrics that matter for an imbalanced target (accuracy alone is misleading)."""
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
@@ -162,14 +127,14 @@ def predict_with_pt(payload: dict, X_raw: pd.DataFrame) -> np.ndarray:
     """
     Predict using ONLY the contents of the exported .pt file (no scikit-learn model needed).
 
-    Repeats what the pipeline does: add the threshold flags (if used), fill the missing temperature,
-    then walk each row down the tree until it reaches a leaf.
+    Repeats what FeatureEngineer does (add the threshold flags, then fill the missing temperature),
+    then walks each row down the tree until it reaches a leaf.
     """
     X = X_raw.copy()
-    if payload["engineer_flags"]:
-        X["temp_missing"] = X["temperature"].isna().astype(int)
-        X["temp_over_90"] = (X["temperature"] > payload["temperature_high"]).astype(int)
-        X["vibration_over_80"] = (X["vibration"] > payload["vibration_high"]).astype(int)
+    # Flags are built BEFORE filling, so a missing temperature never counts as "too hot".
+    X["temp_missing"] = X["temperature"].isna().astype(int)
+    X["temp_over_90"] = (X["temperature"] > payload["temperature_high"]).astype(int)
+    X["vibration_over_80"] = (X["vibration"] > payload["vibration_high"]).astype(int)
     X["temperature"] = X["temperature"].fillna(payload["temperature_fill"])
 
     # scikit-learn compares float32 values against the stored thresholds.
@@ -206,24 +171,20 @@ class DecisionTreeTrainer:
 
     # ---------- data ----------
     def load_split_data(self):
-        """Read the clean CSV, drop the excluded columns and make a stratified split."""
-        df = load_data(self.config["data"]["clean_path"])
+        """Load the raw CSV, clean it with the team's clean_data() and make a stratified split."""
+        raw = load_data(self.config["data"]["raw_path"])
+        df = clean_data(raw, self.config)
 
-        # Optional: leave out machines that have already failed (machine_status == 2), as the
-        # team's preprocessing does. They look normal on every sensor, so they are hard to predict.
-        if self.model_cfg.get("drop_failed_machines", False):
-            failed_value = self.config["preprocessing"]["failed_status_value"]
-            before = len(df)
-            df = df[df["machine_status"] != failed_value].reset_index(drop=True)
-            print(f"Removed {before - len(df):,} already-failed machines "
-                  f"(machine_status == {failed_value}); {len(df):,} rows left")
+        removing = self.config["preprocessing"]["remove_failed_machines"]
+        print(f"Raw rows: {len(raw):,}   after clean_data: {len(df):,}   "
+              f"(preprocessing.remove_failed_machines = {removing})")
+        if not removing:
+            print("Note: machines already in failure are still in the data. They look normal on every "
+                  "sensor, so recall will be much lower than with remove_failed_machines = true.")
 
-        excluded = [c for c in self.model_cfg["exclude_columns"] if c in df.columns]
-
-        X = df.drop(columns=[self.target] + excluded)
+        X = df.drop(columns=[self.target])
         y = df[self.target]
-        print(f"Excluded columns: {excluded}")
-        print(f"Features used: {list(X.columns)}")
+        print(f"Columns given to the model: {list(X.columns)}")
 
         return train_test_split(
             X, y, test_size=self.model_cfg["test_size"], stratify=y, random_state=self.seed
@@ -231,10 +192,10 @@ class DecisionTreeTrainer:
 
     # ---------- model ----------
     def build_pipeline(self, **tree_params) -> Pipeline:
-        """Feature engineering (median fill + flags) followed by the tree, in one pipeline."""
+        """The team's FeatureEngineer (fill temperature + flags) followed by the tree, in one pipeline."""
         return Pipeline(
             [
-                ("features", SensorFeatureEngineer(self.config)),
+                ("features", FeatureEngineer(self.config)),
                 ("tree", DecisionTreeClassifier(random_state=self.seed, **tree_params)),
             ]
         )
@@ -392,8 +353,8 @@ class DecisionTreeTrainer:
         A Decision Tree has no weights. What it learns is its structure, so the file holds:
           * the tree arrays (which feature each node splits on, the threshold, the child nodes,
             and the class values at each node), stored as tensors
-          * what is needed to prepare new data: feature names, whether flags are used, the
-            temperature fill value learned on the training data, and the flag thresholds
+          * what is needed to prepare new data: feature names, the temperature fill value
+            learned on the training data, and the flag thresholds
         Load it with:  payload = torch.load("decision_tree.pt")  and use predict_with_pt().
         """
         import torch  # imported here so the rest of the script works without PyTorch
@@ -411,7 +372,6 @@ class DecisionTreeTrainer:
             "classes": torch.tensor(tree.classes_, dtype=torch.long),
             "feature_names": list(features.transform(X_raw.head(5)).columns),
             "input_columns": list(X_raw.columns),
-            "engineer_flags": bool(self.model_cfg.get("engineer_flags", True)),
             "temperature_fill": float(features.temperature_fill_),
             "temperature_high": float(t["temperature_high"]),
             "vibration_high": float(t["vibration_high"]),

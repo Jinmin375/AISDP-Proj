@@ -38,23 +38,19 @@ preprocessing:
 # ---------------------------------------------------------------------------
 # Decision Tree model — used by src/machine_learning_3/machine_learning_3.py
 # (each teammate keeps their own section so edits do not clash)
+# Data cleaning and the temperature fill / threshold flags come from the shared
+# `data` and `preprocessing` sections above, so nothing about them is repeated here.
 # ---------------------------------------------------------------------------
 decision_tree:
   test_size: 0.2            # share of rows held out for the final test
   random_state: 42
-  # Columns the model must NOT use (they are removed before training).
-  exclude_columns:
-    - predicted_remaining_life
-    - machine_status
-  drop_failed_machines: true
-  engineer_flags: false     # false = the 5 raw sensors only; true = also add temp_missing, temp_over_90, vibration_over_80
   cv_folds: 5               # stratified folds used while tuning
   tuning:
     enabled: true           # false = train once with `defaults` below
-    search: grid            # grid = try every combination below (random = try n_iter random ones)
+    search: grid            # grid = try every combination; random = try n_iter random ones
     n_iter: 300             # only used when search is random
     scoring: f1             # metric to optimise: f1, f2, recall, precision or average_precision
-    param_grid:             # small grid: the settings that gave the best results in the wide search
+    param_grid:
       max_depth: [4, 5, 6]
       min_samples_leaf: [1, 5]
       criterion: [gini, entropy]
@@ -63,7 +59,7 @@ decision_tree:
     enabled: true
     n_splits: 5
     n_repeats: 3
-  defaults:
+  defaults:                 # used when tuning is off (or --no-tune)
     max_depth: 5
     min_samples_leaf: 20
     criterion: gini
