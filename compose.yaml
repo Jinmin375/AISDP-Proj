@@ -38,3 +38,11 @@ services:
     command: >
       jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
       --ServerApp.token='' --ServerApp.password='' --ServerApp.root_dir=/app
+  
+  preprocessing:
+    profiles: ["prep"]
+    build:
+      context: .
+      dockerfile: src/preprocessing.Dockerfile
+    volumes:
+      - ./data:/app/data

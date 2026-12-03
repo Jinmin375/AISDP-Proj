@@ -4,20 +4,22 @@ Data loading, cleaning and feature engineering for the predictive-maintenance pi
 Every step here comes from a finding in eda.ipynb:
   * vibration values below zero are a sign error  -> take the absolute value   (EDA 2.3)
   * temperature is missing completely at random    -> fill with the median     (EDA 2.2)
-  * temperature, vibration and remaining life act
-    as thresholds, not straight lines              -> add yes/no flag features (EDA 5, 9)
-  * some derived columns leak the target           -> drop them                (EDA 6)
+  * temperature and vibration act as thresholds,
+    not straight lines                             -> add yes/no flag features (EDA 5, 9)
+  * some derived columns leak the target           -> leave them out           (EDA 6)
   * machines already in failure look normal to
-    every sensor                                   -> split them off, use a rule (EDA 6.4)
+    every sensor                                   -> leave them out           (EDA 6.4)
+
+The cleaned CSV holds only the 5 sensor columns and the maintenance_required target.
 
 Typical use inside the pipeline:
 
     config = load_config("config.yaml")
     df = load_data(config["data"]["raw_path"])
-    df = clean_data(df, config)
-    model_df, failed_df = split_failed_machines(df, config)
+    df = clean_data(df, config)             # 5 sensor columns + the target
 
-    X, y = model_df.drop(columns=target), model_df[target]
+    target = config["data"]["target"]
+    X, y = df.drop(columns=target), df[target]
     # ... train/test split ...
     prep = FeatureEngineer(config)
     X_train = prep.fit_transform(X_train)   # learns the median from training data only
@@ -54,21 +56,33 @@ def load_data(path: str | Path) -> pd.DataFrame:
 
 def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
-    Fix data errors and drop leaky / useless columns.
+    Fix data errors and keep only the sensor columns and the target.
 
     These steps do not learn anything from the data, so they are safe to run
     on the full dataset before the train/test split.
+
+    Args:
+        df (pd.DataFrame): The raw readings, with every column.
+        config (dict): The loaded config.yaml.
+
+    Returns:
+        pd.DataFrame: The columns listed in data.sensor_columns plus the target. Machines
+            already in failure are left out when preprocessing.remove_failed_machines is true.
+
     """
     df = df.copy()
 
     # Negative vibration is a sign error, not a real reading (EDA 2.3).
     df["vibration"] = df["vibration"].abs()
 
-    # Remove columns that leak the target or carry no signal (EDA 6.5, 7).
-    to_drop = [c for c in config["preprocessing"]["drop_columns"] if c in df.columns]
-    df = df.drop(columns=to_drop)
+    # Machines already in failure always need maintenance but look normal to every sensor,
+    # so no model can learn them from the sensors (EDA 6.4).
+    if config["preprocessing"]["remove_failed_machines"]:
+        df, _ = split_failed_machines(df, config)
 
-    return df
+    # Keep only the sensors and the target. Every other column leaks the target or
+    # carries no signal (EDA 6.5, 7), so it is dropped.
+    return df[config["data"]["sensor_columns"] + [config["data"]["target"]]]
 
 
 def split_failed_machines(df: pd.DataFrame, config: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -127,11 +141,6 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         X["temp_missing"] = X["temperature"].isna().astype(int)
         X["temp_over_90"] = (X["temperature"] > t["temperature_high"]).astype(int)
         X["vibration_over_80"] = (X["vibration"] > t["vibration_high"]).astype(int)
-        X["rul_under_20"] = (X["predicted_remaining_life"] < t["rul_critical"]).astype(int)
-        X["rul_under_50"] = (X["predicted_remaining_life"] < t["rul_warning"]).astype(int)
-        X["sensor_alarm"] = (
-            (X["temp_over_90"] | X["vibration_over_80"]) & X["rul_under_50"]
-        ).astype(int)
 
         X["temperature"] = X["temperature"].fillna(self.temperature_fill_)
         return X

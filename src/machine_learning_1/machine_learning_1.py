@@ -1,35 +1,30 @@
-"""Predictive maintenance classifier - one model: gradient boosting.
-
-Predicts `maintenance_required` (0 / 1) from machine sensor readings.
-
-Pipeline
-  1. Load the cleaned CSV and (optionally) drop machines that have already failed.
-  2. Stratified train / test split.
-  3. Permutation feature importance, then drop the weak sensors (one switch in the config).
-  4. Optuna tunes a HistGradientBoostingClassifier (hyper-parameters + decision threshold)
-     to maximise recall while keeping precision above a floor.
-  5. The tuned model is scored once on the untouched test set; metrics, charts and the model are saved.
-
-Progress is printed as it runs: numbered stages, one line per Optuna trial (with an ETA) and a
-"still working" heartbeat, so `docker compose up` never looks frozen.
-
-Every setting comes from the config file - nothing is hard-coded here.
-
-Run:  python machine_learning_1.py [--config path/to/config1.yaml]
 """
-import argparse
+Predict `maintenance_required` with one tuned gradient boosting model.
+
+Steps: load the data, split it into train and test rows, rank the columns by permutation
+importance, tune a HistGradientBoostingClassifier with Optuna, then score it once on the
+test rows and save the results.
+
+Every setting lives in config.yaml (the `hist_gradient_boosting` section plus the shared
+`data` section). The data file comes from src/preprocessing.py. Run it from the project folder:
+
+    python src/machine_learning_1/machine_learning_1.py
+
+To read a different config file, set the CONFIG_PATH environment variable first.
+"""
+from __future__ import annotations
+
 import json
 import logging
 import os
-import sys
-import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import joblib
 import matplotlib
 
-matplotlib.use("Agg")
+matplotlib.use("Agg")  # Draw charts straight to files; there is no screen inside Docker.
 import matplotlib.pyplot as plt
 import numpy as np
 import optuna
@@ -41,346 +36,437 @@ from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 
-log = logging.getLogger("maintenance")
+REQUIRED_SECTIONS = ["split", "feature_importance", "model", "optuna", "output"]
+log = logging.getLogger(__name__)
 
 
-class ConfigError(Exception):
-    """A problem with the config file (shown as a one-line error instead of a traceback)."""
+def load_config(path: str) -> dict:
+    """
+    Read config.yaml and return the settings of this model.
 
+    The data file, target column and sensor columns are shared by every model, so they are
+    read from the shared `data` section and added to the settings as `data`.
 
-REQUIRED_SECTIONS = ["paths", "data", "split", "feature_selection", "feature_importance", "model",
-                     "optuna", "progress", "output"]
+    Args:
+        path (str): Location of the config.yaml file.
 
+    Returns:
+        dict: The `hist_gradient_boosting` section of the config, plus the `data` settings.
 
-# ----------------------------------------------------------------------------- progress
-def fmt_time(seconds):
-    seconds = int(seconds)
-    hours, rest = divmod(seconds, 3600)
-    minutes, secs = divmod(rest, 60)
-    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+    """
+    try:
+        with open(path, encoding="utf-8") as file:
+            config = yaml.safe_load(file)
+    except FileNotFoundError as e:
+        raise FileNotFoundError(
+            f"Config file '{path}' not found. Run from the project folder or set CONFIG_PATH."
+        ) from e
+    except yaml.YAMLError as e:
+        raise ValueError(f"Config file '{path}' is not valid YAML: {e}") from e
 
+    # Add the settings that every model shares to this model's own settings.
+    try:
+        settings = config["hist_gradient_boosting"]
+        settings["data"] = {
+            "path": config["data"]["clean_path"],
+            "target": config["data"]["target"],
+            "features": config["data"]["sensor_columns"],
+        }
+    except KeyError as e:
+        raise KeyError(f"Config file '{path}' is missing the setting {e}.") from e
 
-class Progress:
-    """Numbered stages plus a heartbeat thread that prints a 'still working' line every N seconds."""
-
-    def __init__(self):
-        self.t0 = time.time()
-        self.total = 0
-        self.n = 0
-        self.stage_name = "starting"
-        self.detail_text = ""
-        self._stop = threading.Event()
-
-    def start(self, total_stages, heartbeat_seconds):
-        self.total, self.t0 = total_stages, time.time()
-        if heartbeat_seconds and heartbeat_seconds > 0:
-            threading.Thread(target=self._beat, args=(heartbeat_seconds,), daemon=True).start()
-
-    def stage(self, name):
-        self.n += 1
-        self.stage_name, self.detail_text = name, ""
-        log.info("[%d/%d] %s | elapsed %s", self.n, self.total, name, fmt_time(self.elapsed()))
-
-    def note(self, text):
-        """A sub-step inside the current stage: logged now and shown by the heartbeat."""
-        self.detail_text = text
-        log.info("      %s", text)
-
-    def detail(self, text):
-        """Update what the heartbeat reports, without printing a line."""
-        self.detail_text = text
-
-    def elapsed(self):
-        return time.time() - self.t0
-
-    def _beat(self, every):
-        while not self._stop.wait(every):
-            extra = f" - {self.detail_text}" if self.detail_text else ""
-            log.info("      ... still working: %s%s | elapsed %s", self.stage_name, extra, fmt_time(self.elapsed()))
-
-    def stop(self):
-        self._stop.set()
-
-
-PROGRESS = Progress()
-
-
-def setup_logging():
-    """Log to stdout and flush after every line, so `docker compose up` shows progress live."""
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(line_buffering=True)
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout, force=True,
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-
-
-# ----------------------------------------------------------------------------- config
-def load_config():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", default=os.environ.get("CONFIG_PATH", str(Path(__file__).with_name("config1.yaml"))),
-                        help="path to the config file (default: config1.yaml next to this script, or $CONFIG_PATH)")
-    args = parser.parse_args()
-    with open(args.config, "r", encoding="utf-8") as fh:
-        cfg = yaml.safe_load(fh)
-    missing = [s for s in REQUIRED_SECTIONS if s not in cfg]
+    # Stop now if a whole section is missing, not after the slow importance step.
+    missing = [name for name in REQUIRED_SECTIONS if name not in settings]
     if missing:
-        raise ConfigError(f"{args.config} is missing the section(s) {missing}. Copy them from the latest config1.yaml.")
-    log.info("Loaded config from %s", args.config)
-    return cfg
+        raise KeyError(f"Config file '{path}': hist_gradient_boosting is missing {missing}.")
+    return settings
 
 
-# ----------------------------------------------------------------------------- data
-def load_data(cfg):
-    d = cfg["data"]
-    df = pd.read_csv(cfg["paths"]["data_path"])
-    needed = list(d["features"]) + [d["target"]]
-    if d["filter_failed_machines"]:
-        needed.append(d["status_column"])
-    missing = [c for c in needed if c not in df.columns]
+def load_data(settings: dict) -> tuple[pd.DataFrame, pd.Series]:
+    """
+    Read the cleaned CSV and split it into the sensor columns and the maintenance flag.
+
+    Args:
+        settings (dict): The settings returned by load_config.
+
+    Returns:
+        tuple[pd.DataFrame, pd.Series]: The feature columns and the 0/1 target.
+
+    """
+    data = settings["data"]
+    try:
+        df = pd.read_csv(data["path"])
+    except FileNotFoundError as e:
+        raise FileNotFoundError(
+            f"Data file '{data['path']}' not found. "
+            "Run from the project folder or fix data.clean_path in config.yaml."
+        ) from e
+
+    # The cleaned file must hold exactly the sensor columns and the target. A missing column
+    # is a typo in config.yaml. An extra column means the file was made by an older
+    # preprocessing.py and may still contain machines that already failed.
+    expected = data["features"] + [data["target"]]
+    missing = [column for column in expected if column not in df.columns]
     if missing:
-        raise KeyError(f"Columns {missing} are not in {cfg['paths']['data_path']} (found: {list(df.columns)})")
+        raise KeyError(f"Columns {missing} are not in '{data['path']}'. Found: {list(df.columns)}")
+    extra = [column for column in df.columns if column not in expected]
+    if extra:
+        raise ValueError(f"'{data['path']}' has the extra columns {extra}. "
+                         "Rebuild it with: python src/preprocessing.py")
 
-    n0 = len(df)
-    if d["drop_duplicates"]:
-        df = df.drop_duplicates()
-    for col in d.get("abs_columns") or []:
-        df[col] = df[col].abs()
-    if d["filter_failed_machines"]:
-        df = df[df[d["status_column"]] != d["failed_status_value"]]
-        log.info("Removed machines already failed (%s == %s)", d["status_column"], d["failed_status_value"])
-    df = df.reset_index(drop=True)
-    log.info("Rows: %d loaded -> %d used | positive rate %.3f", n0, len(df), df[d["target"]].mean())
-    return df[list(d["features"])], df[d["target"]].astype(int)
+    log.info("Loaded %d rows; %.1f%% need maintenance", len(df), 100 * df[data["target"]].mean())
+    return df[data["features"]], df[data["target"]].astype(int)
 
 
-# ----------------------------------------------------------------------------- metrics
-def precision_recall_at(y, proba, threshold):
-    """Fast precision / recall in plain numpy - used inside Optuna trials."""
-    truth = np.asarray(y) == 1
-    pred = np.asarray(proba) >= threshold
-    tp = np.count_nonzero(pred & truth)
-    n_pred, n_true = np.count_nonzero(pred), np.count_nonzero(truth)
-    return (tp / n_pred if n_pred else 0.0, tp / n_true if n_true else 0.0)
+def suggest_param(trial: optuna.Trial, name: str, spec: list | dict) -> float | int | str | None:
+    """
+    Ask Optuna for one value, following a search_space entry from config.yaml.
 
+    Args:
+        trial (optuna.Trial): The trial Optuna is running.
+        name (str): Name of the hyper-parameter, for example "learning_rate".
+        spec (list | dict): A list of choices, or {low, high, log} for a range of numbers.
 
-def objective_score(precision, recall, obj_cfg):
-    """Recall, minus a penalty when precision falls below the allowed floor."""
-    shortfall = max(0.0, obj_cfg["min_precision"] - precision)
-    return recall - obj_cfg["penalty_weight"] * shortfall
+    Returns:
+        float | int | str | None: The value picked for this trial.
 
-
-def evaluate(y, proba, threshold):
-    pred = (proba >= threshold).astype(int)
-    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
-    return {
-        "threshold": round(float(threshold), 4),
-        "precision": round(float(precision_score(y, pred, zero_division=0)), 4),
-        "recall": round(float(recall_score(y, pred, zero_division=0)), 4),
-        "f1": round(float(f1_score(y, pred, zero_division=0)), 4),
-        "pr_auc": round(float(average_precision_score(y, proba)), 4),
-        "roc_auc": round(float(roc_auc_score(y, proba)), 4),
-        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
-    }
-
-
-# ----------------------------------------------------------------------------- feature selection
-def select_features(X_train, y_train, cfg):
-    """Rank every candidate column, then apply the switch (and optional automatic filter) from the config."""
-    fs, fi = cfg["feature_selection"], cfg["feature_importance"]
-    candidates = list(X_train.columns)
-    seed = cfg["split"]["random_state"]
-
-    # 1) importance of EVERY candidate column - this is the evidence behind the switch
-    if fi["enabled"]:
-        PROGRESS.note(f"measuring permutation importance of {len(candidates)} columns ({fi['n_repeats']} shuffles each)")
-        X_fit, X_val, y_fit, y_val = train_test_split(X_train, y_train, test_size=fi["validation_size"],
-                                                      stratify=y_train, random_state=seed)
-        model = HistGradientBoostingClassifier(**cfg["model"]["hist_gradient_boosting"]).fit(X_fit, y_fit)
-        res = permutation_importance(model, X_val, y_val, scoring=fi["scoring"], n_repeats=fi["n_repeats"],
-                                     random_state=seed, n_jobs=1)
-        table = (pd.DataFrame({"feature": candidates, "importance_mean": res.importances_mean,
-                               "importance_std": res.importances_std})
-                 .sort_values("importance_mean", ascending=False).reset_index(drop=True))
-        log.info("Permutation importance (%s):\n%s", fi["scoring"], table.round(4).to_string(index=False))
-    else:
-        table = pd.DataFrame({"feature": candidates, "importance_mean": np.nan, "importance_std": np.nan})
-
-    # 2) the manual switch: drop the weak sensors by name
-    keep = list(candidates)
-    status = {c: "used" for c in candidates}
-    if fs["drop_low_impact_sensors"]:
-        unknown = [c for c in fs["low_impact_sensors"] if c not in candidates]
-        if unknown:
-            log.warning("feature_selection.low_impact_sensors lists columns that are not in data.features: %s", unknown)
-        for col in fs["low_impact_sensors"]:
-            if col in keep:
-                keep.remove(col)
-                status[col] = "dropped (drop_low_impact_sensors switch)"
-        log.info("Switch drop_low_impact_sensors = true -> dropped %s", [c for c in fs["low_impact_sensors"] if c in candidates])
-    else:
-        log.info("Switch drop_low_impact_sensors = false -> keeping every column in data.features")
-
-    # 3) optional automatic filter by importance
-    if fi["enabled"] and fi["apply_filter"]:
-        strong = table.loc[table.importance_mean > fi["min_importance"], "feature"].tolist()
-        filtered = [c for c in keep if c in strong]
-        if len(filtered) < fi["min_features"]:
-            filtered = [f for f in table["feature"] if f in keep][: fi["min_features"]]
-        for col in keep:
-            if col not in filtered:
-                status[col] = "dropped (importance filter)"
-        keep = [c for c in candidates if c in filtered]
-
-    if not keep:
-        raise ConfigError("No features left to train on - check feature_selection in the config.")
-    table["selected"] = table["feature"].isin(keep)
-    table["status"] = table["feature"].map(status)
-    log.info("Training on %d feature(s): %s", len(keep), keep)
-    return keep, table
-
-
-def plot_importance(table, path, dpi):
-    t = table.dropna(subset=["importance_mean"]).sort_values("importance_mean")
-    if t.empty:
-        return
-    colors = ["#2a78d6" if s else "#b5b3ad" for s in t["selected"]]
-    fig, ax = plt.subplots(figsize=(8, 0.6 * len(t) + 1.5))
-    ax.barh(t["feature"], t["importance_mean"], xerr=t["importance_std"], color=colors, capsize=3)
-    ax.set_xlabel("Permutation importance (drop in score when the column is shuffled)")
-    ax.set_title("Feature importance (blue = used for training, grey = dropped)", loc="left", fontweight="bold")
-    ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-# ----------------------------------------------------------------------------- optuna
-def suggest(trial, name, spec):
-    """Read one search-space entry from the config: a list = categorical, {low, high[, log]} = number."""
+    """
     if isinstance(spec, list):
         return trial.suggest_categorical(name, spec)
+
+    # Whole-number bounds (such as 100 to 300) give a whole-number parameter; decimals give a float.
     low, high, use_log = spec["low"], spec["high"], spec.get("log", False)
     if isinstance(low, int) and isinstance(high, int) and not use_log:
         return trial.suggest_int(name, low, high)
     return trial.suggest_float(name, float(low), float(high), log=use_log)
 
 
-def tune_boosting(X_train, y_train, cfg):
-    oc = cfg["optuna"]
-    total = oc["n_trials"]
-    every = max(1, int(cfg["progress"]["log_every_n_trials"]))
-    fixed = cfg["model"]["hist_gradient_boosting"]
-    skf = StratifiedKFold(oc["cv_folds"], shuffle=True, random_state=oc["seed"])
-    optuna.logging.set_verbosity(getattr(optuna.logging, oc["log_level"]))
-    t0 = time.time()
+def plot_importance(importance: pd.DataFrame, path: Path, dpi: int) -> None:
+    """
+    Draw the importance of each column as a bar chart and save it as a picture.
 
-    def objective(trial):
-        PROGRESS.detail(f"trial {trial.number + 1}/{total} running")
-        params = {name: suggest(trial, name, spec) for name, spec in oc["search_space"].items()}
-        threshold = suggest(trial, "threshold", oc["threshold"])
-        model = HistGradientBoostingClassifier(**fixed, **params)
-        proba = cross_val_predict(model, X_train, y_train, cv=skf, method="predict_proba", n_jobs=oc["n_jobs"])[:, 1]
-        precision, recall = precision_recall_at(y_train, proba, threshold)
-        trial.set_user_attr("cv_precision", float(precision))
-        trial.set_user_attr("cv_recall", float(recall))
-        return objective_score(precision, recall, oc["objective"])
+    Args:
+        importance (pd.DataFrame): Ranking with the columns feature, importance_mean,
+            importance_std and selected.
+        path (Path): Where to save the PNG file.
+        dpi (int): Resolution of the picture.
 
-    def on_trial_done(study, trial):
-        """Progress line after each trial: its score, the best so far, elapsed time and ETA."""
-        done = trial.number + 1
-        if trial.value is None:
-            return
-        best = study.best_trial
-        PROGRESS.detail(f"trial {done}/{total} finished, best score so far {best.value:.4f}")
-        if done % every and done != total:
-            return
-        elapsed = time.time() - t0
-        eta = elapsed / done * max(total - done, 0)
-        log.info("      Optuna trial %d/%d | score %.4f (precision %.3f, recall %.3f) | best %.4f (trial %d) | "
-                 "tuning time %s | ~%s left", done, total, trial.value, trial.user_attrs.get("cv_precision", float("nan")),
-                 trial.user_attrs.get("cv_recall", float("nan")), best.value, best.number + 1,
-                 fmt_time(elapsed), fmt_time(eta))
+    """
+    # Blue bars are the columns used for training, grey bars the ones that were dropped.
+    ranking = importance.sort_values("importance_mean")
+    colors = ["#2a78d6" if used else "#b5b3ad" for used in ranking["selected"]]
 
-    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=oc["seed"]))
-    study.optimize(objective, n_trials=total, timeout=oc["timeout_seconds"], callbacks=[on_trial_done])
-
-    best = dict(study.best_params)
-    threshold = best.pop("threshold")
-    log.info("Optuna finished | best score %.4f | CV precision %.3f recall %.3f | threshold %.3f",
-             study.best_value, study.best_trial.user_attrs["cv_precision"],
-             study.best_trial.user_attrs["cv_recall"], threshold)
-    return best, threshold, study
+    # The chart gets taller with more columns. The thin lines (xerr) show how much the
+    # importance changed between the shuffles.
+    figure, axis = plt.subplots(figsize=(8, 0.6 * len(ranking) + 1.5))
+    axis.barh(ranking["feature"], ranking["importance_mean"], xerr=ranking["importance_std"],
+              color=colors, capsize=3)
+    axis.set_xlabel("Permutation importance (drop in score when the column is shuffled)")
+    axis.set_title("Feature importance (blue = used for training, grey = dropped)", loc="left")
+    figure.tight_layout()
+    figure.savefig(path, dpi=dpi)
+    plt.close(figure)
 
 
-# ----------------------------------------------------------------------------- main
-def run(cfg):
-    out = Path(cfg["paths"]["output_dir"])
-    out.mkdir(parents=True, exist_ok=True)
+class MaintenanceModel:
+    """
+    Gradient boosting model that flags machines which need maintenance.
 
-    PROGRESS.stage("Loading data and splitting train / test")
-    X, y = load_data(cfg)
+    Create it with the settings, call train(), then predict(), evaluate() and save().
+    """
+
+    def __init__(self, settings: dict) -> None:
+        """
+        Store the settings. Nothing is trained yet.
+
+        Args:
+            settings (dict): The settings returned by load_config.
+
+        """
+        self.settings = settings                 # attribute: all settings from config.yaml
+        self.fixed_params = settings["model"]    # attribute: model settings that are not tuned
+        self.features = []                       # attribute: columns used for training
+        self.importance = None                   # attribute: importance ranking of every column
+        self.best_params = {}                    # attribute: hyper-parameters found by Optuna
+        self.threshold = 0.5                     # attribute: flag a machine from this probability
+        self.study = None                        # attribute: the Optuna study with every trial
+        self.model = None                        # attribute: the fitted classifier, once trained
+
+    def train(self, X_train: pd.DataFrame, y_train: pd.Series) -> None:
+        """
+        Choose the columns, tune the model and fit it on all training rows.
+
+        Args:
+            X_train (pd.DataFrame): Sensor columns of the training rows.
+            y_train (pd.Series): 0/1 maintenance flag of the training rows.
+
+        """
+        self._rank_features(X_train, y_train)
+        self._tune(X_train[self.features], y_train)
+
+        log.info("Training the final model on all %d training rows", len(X_train))
+        self.model = HistGradientBoostingClassifier(**self.fixed_params, **self.best_params)
+        self.model.fit(X_train[self.features], y_train)
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        """
+        Give the probability that each row needs maintenance.
+
+        Args:
+            X (pd.DataFrame): Sensor columns of the rows to score.
+
+        Returns:
+            np.ndarray: One probability between 0 and 1 per row.
+
+        """
+        if self.model is None:
+            raise ValueError("The model is not trained yet. Call train() first.")
+        return self.model.predict_proba(X[self.features])[:, 1]
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        """
+        Flag the rows that need maintenance, using the threshold found while tuning.
+
+        Args:
+            X (pd.DataFrame): Sensor columns of the rows to score.
+
+        Returns:
+            np.ndarray: 1 for a row that needs maintenance, 0 for a row that does not.
+
+        """
+        return (self.predict_proba(X) >= self.threshold).astype(int)
+
+    def evaluate(self, X: pd.DataFrame, y: pd.Series) -> dict:
+        """
+        Score the trained model on rows it has never seen.
+
+        Args:
+            X (pd.DataFrame): Sensor columns of the test rows.
+            y (pd.Series): The true 0/1 maintenance flags.
+
+        Returns:
+            dict: The threshold, precision, recall, f1, pr_auc and roc_auc (rounded to 4
+                decimals) and the confusion-matrix counts tn, fp, fn and tp.
+
+        """
+        probabilities = self.predict_proba(X)
+        flagged = self.predict(X)
+
+        # The 2x2 confusion matrix flattens into these four counts, in this order.
+        tn, fp, fn, tp = confusion_matrix(y, flagged, labels=[0, 1]).ravel()
+        return {
+            "threshold": round(self.threshold, 4),
+            "precision": round(precision_score(y, flagged, zero_division=0), 4),
+            "recall": round(recall_score(y, flagged, zero_division=0), 4),
+            "f1": round(f1_score(y, flagged, zero_division=0), 4),
+            "pr_auc": round(average_precision_score(y, probabilities), 4),
+            "roc_auc": round(roc_auc_score(y, probabilities), 4),
+            "tn": int(tn),
+            "fp": int(fp),
+            "fn": int(fn),
+            "tp": int(tp),
+        }
+
+    def save(self, output_dir: Path) -> None:
+        """
+        Write the model and the files that explain it into a folder.
+
+        Args:
+            output_dir (Path): Folder for the files. It is created when it does not exist.
+
+        """
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save the model first, so a problem with the other files can never lose it.
+        joblib.dump({"model": self.model, "features": self.features, "threshold": self.threshold},
+                    output_dir / "model_hist_gradient_boosting.joblib")
+        best = {**self.best_params, "threshold": self.threshold}
+        (output_dir / "best_params.json").write_text(json.dumps(best, indent=2))
+        self.study.trials_dataframe().to_csv(output_dir / "optuna_trials.csv", index=False)
+        self.importance.to_csv(output_dir / "feature_importance.csv", index=False)
+        plot_importance(self.importance, output_dir / "feature_importance.png",
+                        self.settings["output"]["figure_dpi"])
+
+    def _rank_features(self, X_train: pd.DataFrame, y_train: pd.Series) -> None:
+        """
+        Measure how much each column matters and, if apply_filter is on, drop the weak ones.
+
+        Args:
+            X_train (pd.DataFrame): Sensor columns of the training rows.
+            y_train (pd.Series): 0/1 maintenance flag of the training rows.
+
+        """
+        settings = self.settings["feature_importance"]
+        seed = self.settings["split"]["random_state"]
+        log.info("Ranking the %d columns by permutation importance (%d shuffles each)",
+                 X_train.shape[1], settings["n_repeats"])
+
+        # Importance must be measured on rows the model has not learned from, so set a part
+        # of the training rows aside and fit a first model on the rest.
+        X_fit, X_val, y_fit, y_val = train_test_split(
+            X_train, y_train, test_size=settings["validation_size"], stratify=y_train,
+            random_state=seed)
+        model = HistGradientBoostingClassifier(**self.fixed_params).fit(X_fit, y_fit)
+
+        # Shuffle one column at a time and see how much the score drops. A big drop means the
+        # model relies on that column; no drop means the column is not needed.
+        result = permutation_importance(
+            model, X_val, y_val, scoring=settings["scoring"],
+            n_repeats=settings["n_repeats"], random_state=seed)
+        ranking = pd.DataFrame({"feature": X_train.columns,
+                                "importance_mean": result.importances_mean,
+                                "importance_std": result.importances_std})
+        ranking = ranking.sort_values("importance_mean", ascending=False).reset_index(drop=True)
+
+        # With apply_filter on, keep only the columns whose importance is above min_importance.
+        # With it off, keep every column (the ranking is still saved so you can see it).
+        if settings["apply_filter"]:
+            ranking["selected"] = ranking["importance_mean"] > settings["min_importance"]
+        else:
+            ranking["selected"] = True
+        self.importance = ranking
+
+        # Keep the selected columns in their original order.
+        selected = set(ranking.loc[ranking["selected"], "feature"])
+        self.features = [column for column in X_train.columns if column in selected]
+        log.info("Permutation importance (%s):\n%s", settings["scoring"],
+                 ranking.round(4).to_string(index=False))
+        log.info("Training on %d of %d columns: %s",
+                 len(self.features), X_train.shape[1], self.features)
+        if not self.features:
+            raise ValueError(
+                f"No column has importance above min_importance ({settings['min_importance']}). "
+                "Lower it or set apply_filter to false.")
+
+    def _tune(self, X_train: pd.DataFrame, y_train: pd.Series) -> None:
+        """
+        Search for the best hyper-parameters and decision threshold with Optuna.
+
+        Args:
+            X_train (pd.DataFrame): The training columns that passed the importance filter.
+            y_train (pd.Series): 0/1 maintenance flag of the training rows.
+
+        """
+        settings = self.settings["optuna"]
+        log.info("Tuning with Optuna: %d trials, each with %d-fold cross-validation",
+                 settings["n_trials"], settings["cv_folds"])
+
+        # _score_trial logs one line per trial, so silence Optuna's own progress lines.
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        self.study = optuna.create_study(
+            direction="maximize", sampler=optuna.samplers.TPESampler(seed=settings["seed"]))
+        # Optuna calls the function once per trial; the lambda passes the training data along.
+        self.study.optimize(lambda trial: self._score_trial(trial, X_train, y_train),
+                            n_trials=settings["n_trials"], timeout=settings["timeout_seconds"])
+
+        # The threshold was tuned together with the model settings, but it is not a model
+        # setting, so keep it apart from them.
+        self.best_params = dict(self.study.best_params)
+        self.threshold = self.best_params.pop("threshold")
+        log.info("Best trial: #%d with score %.4f and threshold %.3f",
+                 self.study.best_trial.number + 1, self.study.best_value, self.threshold)
+
+    def _score_trial(self, trial: optuna.Trial, X_train: pd.DataFrame, y_train: pd.Series) -> float:
+        """
+        Score one set of hyper-parameters with cross-validation. Higher is better.
+
+        The score is recall - penalty_weight * max(0, min_precision - precision): catch as many
+        maintenance cases as possible, but pay a penalty when precision falls below the floor.
+        Recall alone would be useless, because flagging every machine gives a recall of 1.
+
+        Args:
+            trial (optuna.Trial): The trial Optuna is running. It supplies the values to try.
+            X_train (pd.DataFrame): The training columns.
+            y_train (pd.Series): 0/1 maintenance flag of the training rows.
+
+        Returns:
+            float: The score of this trial.
+
+        """
+        settings = self.settings["optuna"]
+        goal = settings["objective"]
+        log.info("Trial %d/%d: cross-validating...", trial.number + 1, settings["n_trials"])
+
+        # Ask Optuna for a value of every hyper-parameter listed in the search_space of
+        # config.yaml, and then for the threshold.
+        params = {name: suggest_param(trial, name, spec)
+                  for name, spec in settings["search_space"].items()}
+        threshold = trial.suggest_float(
+            "threshold", settings["threshold"]["low"], settings["threshold"]["high"])
+
+        # Split the training rows into folds that each hold the same share of maintenance cases.
+        folds = StratifiedKFold(settings["cv_folds"], shuffle=True, random_state=settings["seed"])
+
+        # Fixed settings from config.yaml plus the values Optuna picked for this trial.
+        model = HistGradientBoostingClassifier(**self.fixed_params, **params)
+
+        # Every training row gets a probability from a model that did not see that row.
+        # (cross_val_predict returns two columns; [:, 1] is the "needs maintenance" one.)
+        probabilities = cross_val_predict(
+            model, X_train, y_train, cv=folds, method="predict_proba")[:, 1]
+
+        # Flag the rows at or above the threshold and measure how good the flags are.
+        flagged = (probabilities >= threshold).astype(int)
+        precision = precision_score(y_train, flagged, zero_division=0)
+        recall = recall_score(y_train, flagged, zero_division=0)
+        trial.set_user_attr("cv_precision", precision)
+        trial.set_user_attr("cv_recall", recall)
+
+        # The penalty is 0 while precision is at or above min_precision, then grows as it drops.
+        score = recall - goal["penalty_weight"] * max(0.0, goal["min_precision"] - precision)
+        log.info("Trial %d/%d: precision %.3f, recall %.3f, score %.4f",
+                 trial.number + 1, settings["n_trials"], precision, recall, score)
+        return score
+
+
+def run(settings: dict) -> None:
+    """
+    Run the whole pipeline: load the data, train, test and save.
+
+    Args:
+        settings (dict): The settings returned by load_config.
+
+    """
+    start = time.time()
+    output_dir = Path(settings["output"]["output_dir"])
+    X, y = load_data(settings)
+
+    # Hold some rows back for the final test. stratify keeps the share of maintenance cases
+    # the same in the training and the test rows.
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=cfg["split"]["test_size"], stratify=y, random_state=cfg["split"]["random_state"])
-    log.info("Train %d rows | test %d rows", len(X_train), len(X_test))
+        X, y, test_size=settings["split"]["test_size"], stratify=y,
+        random_state=settings["split"]["random_state"])
+    log.info("Train: %d rows, test: %d rows", len(X_train), len(X_test))
 
-    # feature importance -> choose the features the model will use
-    PROGRESS.stage("Feature importance and feature selection")
-    selected, importance = select_features(X_train, y_train, cfg)
-    importance.to_csv(out / "feature_importance.csv", index=False)
-    plot_importance(importance, out / "feature_importance.png", cfg["output"]["figure_dpi"])
+    model = MaintenanceModel(settings)
+    model.train(X_train, y_train)
 
-    # tune gradient boosting on the selected features
-    oc = cfg["optuna"]
-    PROGRESS.stage(f"Tuning gradient boosting with Optuna ({oc['n_trials']} trials x {oc['cv_folds']}-fold CV)")
-    best_params, threshold, study = tune_boosting(X_train[selected], y_train, cfg)
-    study.trials_dataframe().to_csv(out / "optuna_trials.csv", index=False)
+    log.info("Scoring the model on the test rows")
+    scores = model.evaluate(X_test, y_test)
+    log.info("Test scores: precision %.3f | recall %.3f | f1 %.3f | pr_auc %.3f | roc_auc %.3f",
+             scores["precision"], scores["recall"], scores["f1"], scores["pr_auc"],
+             scores["roc_auc"])
+    log.info("Caught %d of %d maintenance cases (%d missed) with %d false alarms",
+             scores["tp"], scores["tp"] + scores["fn"], scores["fn"], scores["fp"])
 
-    PROGRESS.stage("Training the final model on all training rows")
-    model = HistGradientBoostingClassifier(**cfg["model"]["hist_gradient_boosting"], **best_params)
-    model.fit(X_train[selected], y_train)
-
-    # final score on the untouched test set
-    PROGRESS.stage("Scoring on the test set and saving results")
-    result = evaluate(y_test, model.predict_proba(X_test[selected])[:, 1], threshold)
+    model.save(output_dir)
     metrics = {
         "model": "HistGradientBoostingClassifier",
-        "rows_used": int(len(X)),
+        "rows_used": len(X),
         "positive_rate": round(float(y.mean()), 4),
-        "filter_failed_machines": cfg["data"]["filter_failed_machines"],
-        "drop_low_impact_sensors": cfg["feature_selection"]["drop_low_impact_sensors"],
-        "selected_features": selected,
-        "dropped_features": [c for c in X.columns if c not in selected],
-        "best_params": best_params,
-        "test_metrics": result,
-        "runtime_seconds": round(PROGRESS.elapsed(), 1),
+        "importance_filter": settings["feature_importance"]["apply_filter"],
+        "selected_features": model.features,
+        "dropped_features": [column for column in X.columns if column not in model.features],
+        "best_params": model.best_params,
+        "test_metrics": scores,
+        "runtime_seconds": round(time.time() - start, 1),
     }
-    (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    (out / "best_params.json").write_text(json.dumps({**best_params, "threshold": threshold}, indent=2))
-    if cfg["output"]["save_models"]:
-        joblib.dump({"model": model, "features": selected, "threshold": threshold},
-                    out / "model_hist_gradient_boosting.joblib")
-
-    print("\n=== TEST SET RESULTS (gradient boosting) ===")
-    print(pd.DataFrame([result], index=["hist_gradient_boosting"])
-          [["threshold", "precision", "recall", "f1", "pr_auc", "roc_auc", "tp", "fp", "fn", "tn"]].to_string())
-    print(f"\nCaught {result['tp']} of {result['tp'] + result['fn']} maintenance cases "
-          f"({result['fn']} missed) with {result['fp']} false alarms.")
-    print(f"Features used: {selected}")
-    print(f"Finished in {fmt_time(PROGRESS.elapsed())}. Outputs written to: {out.resolve()}")
-
-
-def main():
-    setup_logging()
-    cfg = load_config()
-    PROGRESS.start(total_stages=5, heartbeat_seconds=cfg["progress"]["heartbeat_seconds"])
-    try:
-        run(cfg)
-    finally:
-        PROGRESS.stop()
+    (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    log.info("Finished in %s. Files saved in %s",
+             timedelta(seconds=int(time.time() - start)), output_dir.resolve())
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ConfigError, KeyError, FileNotFoundError) as exc:
-        log.error("%s", exc)
-        sys.exit(1)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    # CONFIG_PATH lets you point to another config file without changing the code.
+    run(load_config(os.environ.get("CONFIG_PATH", "config.yaml")))
