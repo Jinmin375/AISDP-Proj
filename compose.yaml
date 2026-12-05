@@ -11,6 +11,8 @@ services:
     build:
       context: .
       dockerfile: src/machine_learning_2/Dockerfile
+    volumes:
+      - ./saved_model:/app/saved_model
 
   machine_learning_3:
     build:
