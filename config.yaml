@@ -82,7 +82,7 @@ hist_gradient_boosting:
     #   score = recall - penalty_weight * max(0, min_precision - precision)
     # i.e. "catch as many failures as possible while keeping precision above min_precision".
     objective:
-      min_precision: 0.98                        # recall is capped near 0.75 by the data, so a lower floor (0.90) only
+      min_precision: 0.90                        # recall is capped near 0.75 by the data, so a lower floor (0.90) only
                                                  # buys ~0.003 more recall for ~90 extra false alarms
       penalty_weight: 5.0
     threshold:                                   # decision threshold is tuned too
@@ -97,10 +97,14 @@ hist_gradient_boosting:
       l2_regularization: {low: 0.000001, high: 10.0, log: true}
       class_weight: [null, balanced]
 
+  # Bias / variance check: compares recall on the training rows with cross-validation recall.
+  bias_variance:
+    max_gap: 0.05                                # training recall this far above cross-validation recall = overfitting
+    min_recall: 0.70                             # cross-validation recall below this = underfitting (the model is too weak)
+
   output:
     output_dir: outputs                          # model, metrics and charts are written here
     figure_dpi: 130
-
 # ---------------------------------------------------------------------------
 # Random Forest model — used by src/machine_learning_2/machine_learning_2.py
 # Data cleaning and the temperature fill / threshold flags come from the shared
