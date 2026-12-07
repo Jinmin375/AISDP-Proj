@@ -43,33 +43,16 @@ preprocessing:
 # ---------------------------------------------------------------------------
 decision_tree:
   test_size: 0.2            # share of rows held out for the final test
-  random_state: 42
-  cv_folds: 5               # stratified folds used while tuning
-  tuning:
-    enabled: true           # false = train once with `defaults` below
-    search: grid            # grid = try every combination; random = try n_iter random ones
-    n_iter: 300             # only used when search is random
-    scoring: f1             # metric to optimise: f1, f2, recall, precision or average_precision
-    param_grid:
-      max_depth: [4, 5, 6]
-      min_samples_leaf: [1, 5]
-      criterion: [gini, entropy]
-      class_weight: [null]
-  repeated_cv:              # re-test the chosen settings on many different splits
-    enabled: true
-    n_splits: 5
-    n_repeats: 3
-  defaults:                 # used when tuning is off (or --no-tune)
-    max_depth: 5
-    min_samples_leaf: 20
-    criterion: gini
-    class_weight: balanced
-  importance:
-    scoring: f1             # score used to measure the drop when a column is shuffled
-    n_repeats: 10           # how many times each column is shuffled
+  random_state: 42          # fixed so every run gives the same result
+  cv_folds: 5               # cross-validation folds used while tuning
+  param_grid:               # every combination below is tried; the best F1 wins
+    max_depth: [4, 5, 6]
+    min_samples_leaf: [1, 5]
+    criterion: [gini, entropy]
+    class_weight: [null]
   export_pt: true           # also save the tree as a PyTorch .pt file (needs torch)
   output_dir: saved_model
-# ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
 hist_gradient_boosting:
   split:
     test_size: 0.2                               # share of rows held out for the final test

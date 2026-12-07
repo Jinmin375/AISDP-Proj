@@ -1,436 +1,160 @@
 """
-Decision Tree model for the predictive-maintenance pipeline.
+Decision Tree model: predict maintenance_required from the 5 sensor readings.
 
-Why a Decision Tree (see README):
-  * The EDA showed the target follows simple thresholds (90 C, 80 mm/s, ...),
-    which is exactly what a tree learns.
-  * A single tree is easy to explain: we can print its rules and compare them with
-    the thresholds found in the EDA.
-  * It is the building block of Random Forest, so it shows what ensembling adds.
+Why a Decision Tree: the EDA showed the target follows simple thresholds (temperature > 90,
+vibration > 80), which is exactly what a tree learns, and a single tree is easy to explain.
 
-Data preparation is the team's own code in src/preprocessing.py (nothing is duplicated here):
-clean_data() takes the absolute value of vibration, removes machines already in failure (when
-`preprocessing.remove_failed_machines` is true) and keeps only the 5 sensor columns plus the
-target. FeatureEngineer then fills the missing temperature and adds the threshold flags, inside
-the model pipeline, so it learns the fill value from the training data only.
-
-What it does:
-  1. loads the raw readings and cleans them with the team's clean_data()
-  2. makes a stratified train/test split
-  3. tunes a Decision Tree with stratified cross-validation (grid search or random search)
-     and saves a table of every combination that was tried
-  4. evaluates it on the held-out test set (recall, precision, F1, PR-AUC), and also over many
-     different splits (repeated cross-validation) to show the result is stable
-  5. measures which features matter most (tree importance + permutation importance)
-  6. saves the model (.joblib and a PyTorch .pt export), metrics, learned rules and a
-     feature-importance chart
+The steps, in order (each one is a small function below):
+  1. load_clean_data - the team's clean_data(): removes machines already in failure, keeps 5 sensors
+  2. split           - 80% train / 20% test (the test rows are never used for training or tuning)
+  3. build_model     - FeatureEngineer (fill missing temperature + flags) -> Decision Tree
+  4. tune            - try every setting in config.yaml with 5-fold cross-validation, keep the best F1
+  5. evaluate        - recall, precision and F1 on the unseen test rows
+  6. explain         - which features matter, and the rules the tree learned
+  7. save            - model (.joblib), tree as PyTorch (.pt), tuning table, rules, chart
 
 Run from the project folder (the one that contains config.yaml):
-
     python src/machine_learning_3/machine_learning_3.py
-    python src/machine_learning_3/machine_learning_3.py --no-tune     # skip tuning
-
-All settings are in config.yaml: the shared sections (data, preprocessing) and this model's
-own `decision_tree:` section (split, tuning grid, importance, export).
-
-Packages are listed in requirements.txt (nothing is installed from inside this file).
 """
 
-from __future__ import annotations
-
-import argparse
-import contextlib
-import json
 import sys
 from pathlib import Path
 
-# preprocessing.py lives in src/, one level above this folder.
-_HERE = Path(__file__).resolve().parent
-for _path in (_HERE, _HERE.parent):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # lets us import src/preprocessing.py
 
 import joblib
 import matplotlib
 
-matplotlib.use("Agg")  # draw charts to files; works without a screen (e.g. in Docker)
+matplotlib.use("Agg")  # draw charts without a screen (needed inside Docker)
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
-from sklearn.base import clone
-from sklearn.inspection import permutation_importance
-from sklearn.metrics import (
-    average_precision_score,
-    confusion_matrix,
-    f1_score,
-    fbeta_score,
-    make_scorer,
-    precision_score,
-    recall_score,
-)
-from sklearn.model_selection import (
-    GridSearchCV,
-    RandomizedSearchCV,
-    RepeatedStratifiedKFold,
-    StratifiedKFold,
-    cross_validate,
-    train_test_split,
-)
+from sklearn.metrics import f1_score, precision_score, recall_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import ParameterGrid
 from sklearn.tree import DecisionTreeClassifier, export_text
-from tqdm import tqdm
 
 from preprocessing import FeatureEngineer, clean_data, load_config, load_data
 
-# Name of this model's section in config.yaml (each teammate uses their own section name).
-CONFIG_SECTION = "decision_tree"
+
+def load_clean_data(config):
+    """Load the raw CSV and clean it with the team's code. Returns the features X and the target y."""
+    raw = load_data(config["data"]["raw_path"])
+    df = clean_data(raw, config)
+    print(f"Rows: {len(raw):,} raw -> {len(df):,} after cleaning "
+          f"(already-failed machines removed: {config['preprocessing']['remove_failed_machines']})")
+    target = config["data"]["target"]
+    return df.drop(columns=target), df[target]
 
 
-@contextlib.contextmanager
-def progress_bar(total: int, description: str):
-    """Show a progress bar while scikit-learn runs its jobs in parallel (joblib)."""
-    bar = tqdm(total=total, desc=description, unit="fit", mininterval=1.0)
-
-    class BarCallback(joblib.parallel.BatchCompletionCallBack):
-        def __call__(self, *args, **kwargs):
-            bar.update(n=self.batch_size)
-            return super().__call__(*args, **kwargs)
-
-    original = joblib.parallel.BatchCompletionCallBack
-    joblib.parallel.BatchCompletionCallBack = BarCallback
-    try:
-        yield bar
-    finally:
-        joblib.parallel.BatchCompletionCallBack = original
-        bar.close()
+def build_model(config, seed):
+    """FeatureEngineer and the tree in one pipeline, so the median is learned from training data only."""
+    return Pipeline([
+        ("features", FeatureEngineer(config)),
+        ("tree", DecisionTreeClassifier(random_state=seed)),
+    ])
 
 
-def compute_metrics(y_true, y_pred, y_score=None) -> dict:
-    """Metrics that matter for an imbalanced target (accuracy alone is misleading)."""
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-    metrics = {
-        "recall": recall_score(y_true, y_pred, zero_division=0),
-        "precision": precision_score(y_true, y_pred, zero_division=0),
-        "f1": f1_score(y_true, y_pred, zero_division=0),
-        "true_negatives": int(tn),
-        "false_positives": int(fp),
-        "false_negatives": int(fn),
-        "true_positives": int(tp),
+def tune(model, X_train, y_train, cfg):
+    """Try every combination in param_grid with cross-validation, then refit the best one (best F1)."""
+    grid = {f"tree__{name}": values for name, values in cfg["param_grid"].items()}
+    folds = StratifiedKFold(cfg["cv_folds"], shuffle=True, random_state=cfg["random_state"])
+    search = GridSearchCV(model, grid, cv=folds, scoring=["f1", "recall", "precision"],
+                          refit="f1", n_jobs=-1, verbose=1)
+    search.fit(X_train, y_train)
+    best = {k.replace("tree__", ""): v for k, v in search.best_params_.items()}
+    print(f"Best settings (cross-validated F1 = {search.best_score_:.4f}): {best}")
+    return search
+
+
+def tuning_table(search):
+    """One row per combination that was tried, best first."""
+    results = search.cv_results_
+    table = pd.DataFrame(results["params"]).rename(columns=lambda c: c.replace("tree__", ""))
+    table = table.astype(object).fillna("none")
+    table.insert(0, "rank", results["rank_test_f1"])
+    for metric in ("recall", "precision", "f1"):
+        table[metric] = results[f"mean_test_{metric}"].round(4)
+    return table.sort_values("rank", kind="stable").reset_index(drop=True)
+
+
+def evaluate(model, X_test, y_test):
+    """Score the model on rows it has never seen."""
+    pred = model.predict(X_test)
+    return {
+        "recall": round(recall_score(y_test, pred), 4),        # share of real failures we caught
+        "precision": round(precision_score(y_test, pred), 4),  # share of alerts that were real
+        "f1": round(f1_score(y_test, pred), 4),                # balance of the two
     }
-    if y_score is not None:
-        metrics["pr_auc"] = average_precision_score(y_true, y_score)
-    return {k: round(float(v), 4) if isinstance(v, float) else v for k, v in metrics.items()}
 
 
-def predict_with_pt(payload: dict, X_raw: pd.DataFrame) -> np.ndarray:
+def explain(model, X_test, chart_path):
+    """Which features matter most (saved as a chart), and the rules the tree learned."""
+    tree = model.named_steps["tree"]
+    names = list(model.named_steps["features"].transform(X_test.head()).columns)  # 5 sensors + 3 flags
+
+    # Built into the tree: how much each feature reduced impurity while the tree was built.
+    importance = pd.Series(tree.feature_importances_, index=names).sort_values()
+    print("\nFeature importance:\n" + importance.sort_values(ascending=False).round(4).to_string())
+
+    fig, ax = plt.subplots(figsize=(7, 4))
+    importance.plot.barh(ax=ax, title="Which features matter most?")
+    plt.tight_layout()
+    fig.savefig(chart_path, dpi=130)
+    return export_text(tree, feature_names=names)
+
+
+def export_pt(model, X_train, config, path):
     """
-    Predict using ONLY the contents of the exported .pt file (no scikit-learn model needed).
+    Save the tree as a PyTorch .pt file.
 
-    Repeats what FeatureEngineer does (add the threshold flags, then fill the missing temperature),
-    then walks each row down the tree until it reaches a leaf.
+    A Decision Tree has no weights. What it learns is its structure: for every node, which feature it
+    splits on, the threshold, and which node to go to next. We store those arrays as tensors, together
+    with what is needed to prepare new data (the temperature fill value and the flag thresholds).
     """
-    X = X_raw.copy()
-    # Flags are built BEFORE filling, so a missing temperature never counts as "too hot".
-    X["temp_missing"] = X["temperature"].isna().astype(int)
-    X["temp_over_90"] = (X["temperature"] > payload["temperature_high"]).astype(int)
-    X["vibration_over_80"] = (X["vibration"] > payload["vibration_high"]).astype(int)
-    X["temperature"] = X["temperature"].fillna(payload["temperature_fill"])
+    import torch  # only needed here, so the rest of the script runs without PyTorch
 
-    # scikit-learn compares float32 values against the stored thresholds.
-    data = X[payload["feature_names"]].to_numpy(dtype=np.float32)
-    left, right = payload["children_left"].numpy(), payload["children_right"].numpy()
-    feature, threshold = payload["feature"].numpy(), payload["threshold"].numpy()
-    leaf_class = payload["value"].numpy().argmax(axis=1)
-    classes = payload["classes"].numpy()
-
-    node = np.zeros(len(data), dtype=np.int64)
-    is_leaf = left[node] == -1
-    while not is_leaf.all():
-        active = ~is_leaf
-        go_left = data[active, feature[node[active]]] <= threshold[node[active]]
-        node[active] = np.where(go_left, left[node[active]], right[node[active]])
-        is_leaf = left[node] == -1
-    return classes[leaf_class[node]]
+    features, tree = model.named_steps["features"], model.named_steps["tree"]
+    thresholds = config["preprocessing"]["thresholds"]
+    payload = {
+        "children_left": torch.tensor(tree.tree_.children_left, dtype=torch.long),
+        "children_right": torch.tensor(tree.tree_.children_right, dtype=torch.long),
+        "feature": torch.tensor(tree.tree_.feature, dtype=torch.long),
+        "threshold": torch.tensor(tree.tree_.threshold, dtype=torch.float64),
+        "value": torch.tensor(tree.tree_.value[:, 0, :], dtype=torch.float64),
+        "classes": torch.tensor(tree.classes_, dtype=torch.long),
+        "feature_names": list(features.transform(X_train.head()).columns),
+        "temperature_fill": float(features.temperature_fill_),
+        "temperature_high": float(thresholds["temperature_high"]),
+        "vibration_high": float(thresholds["vibration_high"]),
+    }
+    torch.save(payload, path)
 
 
-class DecisionTreeTrainer:
-    """Loads the data, tunes and trains a Decision Tree, evaluates it and saves it."""
+def main():
+    config = load_config("config.yaml")
+    cfg = config["decision_tree"]
+    out = Path(cfg["output_dir"])
+    out.mkdir(parents=True, exist_ok=True)
 
-    def __init__(self, config: dict):
-        self.config = config
-        self.model_cfg = config[CONFIG_SECTION]
-        self.target = config["data"]["target"]
-        self.seed = self.model_cfg["random_state"]
-        self.pipeline_: Pipeline | None = None
-
-    @staticmethod
-    def get_scoring(name: str):
-        """Scoring name for sklearn. 'f2' is F-beta with beta=2: recall counts twice as much as precision."""
-        return make_scorer(fbeta_score, beta=2) if name == "f2" else name
-
-    # ---------- data ----------
-    def load_split_data(self):
-        """Load the raw CSV, clean it with the team's clean_data() and make a stratified split."""
-        raw = load_data(self.config["data"]["raw_path"])
-        df = clean_data(raw, self.config)
-
-        removing = self.config["preprocessing"]["remove_failed_machines"]
-        print(f"Raw rows: {len(raw):,}   after clean_data: {len(df):,}   "
-              f"(preprocessing.remove_failed_machines = {removing})")
-        if not removing:
-            print("Note: machines already in failure are still in the data. They look normal on every "
-                  "sensor, so recall will be much lower than with remove_failed_machines = true.")
-
-        X = df.drop(columns=[self.target])
-        y = df[self.target]
-        print(f"Columns given to the model: {list(X.columns)}")
-
-        return train_test_split(
-            X, y, test_size=self.model_cfg["test_size"], stratify=y, random_state=self.seed
-        )
-
-    # ---------- model ----------
-    def build_pipeline(self, **tree_params) -> Pipeline:
-        """The team's FeatureEngineer (fill temperature + flags) followed by the tree, in one pipeline."""
-        return Pipeline(
-            [
-                ("features", FeatureEngineer(self.config)),
-                ("tree", DecisionTreeClassifier(random_state=self.seed, **tree_params)),
-            ]
-        )
-
-    def fit(self, X_train, y_train, tune: bool = True) -> dict:
-        """Train the tree, tuning hyperparameters with stratified cross-validation."""
-        tuning = self.model_cfg["tuning"]
-        self.tuning_table_ = None
-        if tune and tuning["enabled"]:
-            grid = {f"tree__{name}": values for name, values in tuning["param_grid"].items()}
-            cv = StratifiedKFold(self.model_cfg["cv_folds"], shuffle=True, random_state=self.seed)
-            # Score every combination on several metrics so the results table is informative;
-            # the one named in the config ("selected") decides which combination wins.
-            scorers = {"selected": self.get_scoring(tuning["scoring"]),
-                       "recall": "recall", "precision": "precision", "f1": "f1"}
-            common = dict(scoring=scorers, refit="selected", cv=cv, n_jobs=-1)
-            if tuning.get("search", "grid") == "random":
-                # Tries n_iter random combinations: much faster than a full grid when there are many settings.
-                search = RandomizedSearchCV(
-                    self.build_pipeline(), grid, n_iter=tuning["n_iter"], random_state=self.seed, **common
-                )
-            else:
-                search = GridSearchCV(self.build_pipeline(), grid, **common)
-            n_candidates = (tuning["n_iter"] if tuning.get("search", "grid") == "random"
-                            else len(ParameterGrid(grid)))
-            with progress_bar(n_candidates * self.model_cfg["cv_folds"], "Tuning"):
-                search.fit(X_train, y_train)
-            self.pipeline_ = search.best_estimator_
-
-            # One readable row per combination that was tried, best first (for the README).
-            res = search.cv_results_
-            table = pd.DataFrame(res["params"]).rename(columns=lambda c: c.replace("tree__", ""))
-            # Show settings as plain text: None -> "none" (not an empty cell), 10.0 -> 10.
-            def tidy(v):
-                if v is None or (isinstance(v, float) and np.isnan(v)):
-                    return "none"
-                return int(v) if isinstance(v, float) and v.is_integer() else v
-            table = table.astype(object).apply(lambda col: col.map(tidy))
-            table.insert(0, "rank", res["rank_test_selected"])
-            for metric in ("recall", "precision", "f1"):
-                table[f"{metric}_mean"] = res[f"mean_test_{metric}"].round(4)
-                table[f"{metric}_std"] = res[f"std_test_{metric}"].round(4)
-            table["fit_time_sec"] = res["mean_fit_time"].round(3)
-            self.tuning_table_ = table.sort_values(["rank", "recall_mean"], ascending=[True, False]).reset_index(drop=True)
-
-            best = {k.replace("tree__", ""): v for k, v in search.best_params_.items()}
-            print(f"Tried {len(self.tuning_table_)} combinations. "
-                  f"Best parameters ({tuning['scoring']} = {search.best_score_:.4f}): {best}")
-            return {"best_params": best, "cv_score": round(float(search.best_score_), 4),
-                    "combinations_tried": int(len(self.tuning_table_))}
-
-        params = self.model_cfg["defaults"]
-        self.pipeline_ = self.build_pipeline(**params).fit(X_train, y_train)
-        print(f"Trained with default parameters: {params}")
-        return {"best_params": params, "cv_score": None}
-
-    # ---------- evaluation ----------
-    def evaluate(self, X_test, y_test) -> dict:
-        """Score the tree on the held-out test set."""
-        pred = self.pipeline_.predict(X_test)
-        score = self.pipeline_.predict_proba(X_test)[:, 1]
-        return compute_metrics(y_test, pred, score)
-
-    def repeated_cv(self, X, y) -> dict:
-        """
-        Re-test the chosen settings on many different train/test splits.
-
-        One test split can be lucky or unlucky. Averaging over several splits shows how stable
-        the recall really is (mean +/- standard deviation).
-        """
-        cfg = self.model_cfg.get("repeated_cv", {})
-        if not cfg.get("enabled", False):
-            return {}
-        cv = RepeatedStratifiedKFold(n_splits=cfg["n_splits"], n_repeats=cfg["n_repeats"], random_state=self.seed)
-        with progress_bar(cfg["n_splits"] * cfg["n_repeats"], "Repeated cross-validation"):
-            scores = cross_validate(clone(self.pipeline_), X, y, cv=cv, n_jobs=-1,
-                                    scoring=["recall", "precision", "f1"])
-        result = {m: {"mean": round(float(scores[f"test_{m}"].mean()), 4),
-                      "std": round(float(scores[f"test_{m}"].std()), 4)} for m in ("recall", "precision", "f1")}
-        print(f"\nRepeated cross-validation ({cfg['n_splits']} folds x {cfg['n_repeats']} repeats):")
-        for m, v in result.items():
-            print(f"  {m}: {v['mean']:.4f} +/- {v['std']:.4f}")
-        return result
-
-    # ---------- feature importance ----------
-    def feature_importance(self, X_test, y_test) -> dict:
-        """
-        Which features contribute most to the prediction?
-
-        * tree importance        - how much each feature reduces impurity inside the tree.
-                                   Includes the engineered flags. Fast, but computed on training data.
-        * permutation importance - shuffle ONE original column in the test set and see how much the
-                                   score drops. Measured on unseen data, so it is the more reliable one.
-        """
-        names = list(self.pipeline_.named_steps["features"].transform(X_test.head(5)).columns)
-        tree_imp = pd.Series(
-            self.pipeline_.named_steps["tree"].feature_importances_, index=names
-        ).sort_values(ascending=False)
-
-        cfg = self.model_cfg["importance"]
-        result = permutation_importance(
-            self.pipeline_, X_test, y_test, scoring=self.get_scoring(cfg["scoring"]),
-            n_repeats=cfg["n_repeats"], random_state=self.seed, n_jobs=-1,
-        )
-        perm = pd.DataFrame(
-            {"importance_mean": result.importances_mean, "importance_std": result.importances_std},
-            index=X_test.columns,
-        ).sort_values("importance_mean", ascending=False)
-
-        print("\nTree importance (share of the tree's splits):")
-        print(tree_imp.round(4).to_string())
-        print(f"\nPermutation importance (drop in {cfg['scoring']} when the column is shuffled):")
-        print(perm.round(4).to_string())
-
-        return {
-            "tree_importance": {k: round(float(v), 4) for k, v in tree_imp.items()},
-            "permutation_importance": {
-                k: {"mean": round(float(r.importance_mean), 4), "std": round(float(r.importance_std), 4)}
-                for k, r in perm.iterrows()
-            },
-            "_tree_series": tree_imp,
-            "_perm_frame": perm,
-        }
-
-    def plot_importance(self, importance: dict, path: Path) -> None:
-        """Bar charts of both importance measures (for the README / presentation)."""
-        tree_imp, perm = importance["_tree_series"], importance["_perm_frame"]
-        fig, axes = plt.subplots(1, 2, figsize=(13, 4.2))
-
-        t = tree_imp.sort_values()
-        axes[0].barh(t.index, t.values, color="#2a78d6")
-        axes[0].set(title="Tree importance", xlabel="share of impurity reduction")
-
-        p = perm.sort_values("importance_mean")
-        axes[1].barh(p.index, p["importance_mean"], xerr=p["importance_std"], color="#eb6834")
-        axes[1].set(title="Permutation importance (test set)",
-                    xlabel=f"drop in {self.model_cfg['importance']['scoring']} when shuffled")
-        for ax in axes:
-            ax.grid(axis="y", visible=False)
-        fig.suptitle("Which features matter most?", fontweight="bold")
-        plt.tight_layout()
-        fig.savefig(path, dpi=130)
-        plt.close(fig)
-
-    def tree_rules(self, X_sample: pd.DataFrame) -> str:
-        """Human-readable rules the tree learned (compare with EDA thresholds)."""
-        names = list(self.pipeline_.named_steps["features"].transform(X_sample.head(5)).columns)
-        return export_text(self.pipeline_.named_steps["tree"], feature_names=names)
-
-    # ---------- .pt export ----------
-    def export_pt(self, X_raw: pd.DataFrame, path: Path) -> dict:
-        """
-        Save the tree as a PyTorch .pt file.
-
-        A Decision Tree has no weights. What it learns is its structure, so the file holds:
-          * the tree arrays (which feature each node splits on, the threshold, the child nodes,
-            and the class values at each node), stored as tensors
-          * what is needed to prepare new data: feature names, the temperature fill value
-            learned on the training data, and the flag thresholds
-        Load it with:  payload = torch.load("decision_tree.pt")  and use predict_with_pt().
-        """
-        import torch  # imported here so the rest of the script works without PyTorch
-
-        features = self.pipeline_.named_steps["features"]
-        tree = self.pipeline_.named_steps["tree"]
-        t = self.config["preprocessing"]["thresholds"]
-        payload = {
-            "model_type": "decision_tree",
-            "children_left": torch.tensor(tree.tree_.children_left, dtype=torch.long),
-            "children_right": torch.tensor(tree.tree_.children_right, dtype=torch.long),
-            "feature": torch.tensor(tree.tree_.feature, dtype=torch.long),
-            "threshold": torch.tensor(tree.tree_.threshold, dtype=torch.float64),
-            "value": torch.tensor(tree.tree_.value[:, 0, :], dtype=torch.float64),
-            "classes": torch.tensor(tree.classes_, dtype=torch.long),
-            "feature_names": list(features.transform(X_raw.head(5)).columns),
-            "input_columns": list(X_raw.columns),
-            "temperature_fill": float(features.temperature_fill_),
-            "temperature_high": float(t["temperature_high"]),
-            "vibration_high": float(t["vibration_high"]),
-        }
-        torch.save(payload, path)
-        return payload
-
-    def check_pt(self, path: Path, X_test: pd.DataFrame) -> bool:
-        """Reload the .pt file and confirm it gives exactly the same predictions as the model."""
-        import torch
-
-        payload = torch.load(path, weights_only=True)
-        same = bool((predict_with_pt(payload, X_test) == self.pipeline_.predict(X_test)).all())
-        print(f".pt file reloaded - predictions match the scikit-learn model: {same}")
-        return same
-
-    # ---------- saving ----------
-    def save(self, results: dict, rules: str, importance: dict, X_train: pd.DataFrame, X_test: pd.DataFrame) -> Path:
-        out_dir = Path(self.model_cfg["output_dir"])
-        out_dir.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self.pipeline_, out_dir / "decision_tree.joblib")
-        (out_dir / "decision_tree_metrics.json").write_text(json.dumps(results, indent=2))
-        (out_dir / "decision_tree_rules.txt").write_text(rules)
-        if getattr(self, "tuning_table_", None) is not None:
-            self.tuning_table_.to_csv(out_dir / "decision_tree_tuning_results.csv", index=False,
-                                        encoding="utf-8-sig")
-        self.plot_importance(importance, out_dir / "decision_tree_feature_importance.png")
-        if self.model_cfg.get("export_pt", True):
-            pt_path = out_dir / "decision_tree.pt"
-            self.export_pt(X_train, pt_path)
-            self.check_pt(pt_path, X_test)
-        return out_dir
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train the Decision Tree model.")
-    parser.add_argument("--config", default="config.yaml", help="Path to the YAML config file.")
-    parser.add_argument("--no-tune", action="store_true", help="Skip tuning, use config defaults.")
-    args = parser.parse_args()
-
-    config = load_config(args.config)
-    trainer = DecisionTreeTrainer(config)
-    X_train, X_test, y_train, y_test = trainer.load_split_data()
+    X, y = load_clean_data(config)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=cfg["test_size"], stratify=y, random_state=cfg["random_state"])
     print(f"Train rows: {len(X_train):,}   Test rows: {len(X_test):,}")
 
-    results = trainer.fit(X_train, y_train, tune=not args.no_tune)
-    results["test_metrics"] = trainer.evaluate(X_test, y_test)
-    print("\nTest metrics\n  " + "  ".join(f"{k}={v}" for k, v in results["test_metrics"].items()))
+    search = tune(build_model(config, cfg["random_state"]), X_train, y_train, cfg)
+    model = search.best_estimator_
 
-    results["repeated_cv"] = trainer.repeated_cv(pd.concat([X_train, X_test]), pd.concat([y_train, y_test]))
+    metrics = evaluate(model, X_test, y_test)
+    print("\nTest results:", metrics)
 
-    importance = trainer.feature_importance(X_test, y_test)
-    results["feature_importance"] = {
-        "tree_importance": importance["tree_importance"],
-        "permutation_importance": importance["permutation_importance"],
-    }
+    rules = explain(model, X_test, out / "decision_tree_feature_importance.png")
 
-    out_dir = trainer.save(results, trainer.tree_rules(X_train), importance, X_train, X_test)
-    print(f"\nSaved model (.joblib and .pt), metrics, tuning table, tree rules and importance chart to {out_dir}/")
+    joblib.dump(model, out / "decision_tree.joblib")
+    tuning_table(search).to_csv(out / "decision_tree_tuning_results.csv", index=False, encoding="utf-8-sig")
+    (out / "decision_tree_rules.txt").write_text(rules)
+    if cfg["export_pt"]:
+        export_pt(model, X_train, config, out / "decision_tree.pt")
+    print(f"\nSaved the model, results and charts to {out}/")
 
 
 if __name__ == "__main__":
