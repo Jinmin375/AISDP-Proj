@@ -61,7 +61,7 @@ hist_gradient_boosting:
   feature_importance:
     # QUICK SWITCH: true  = drop every column whose importance is below min_importance (automatic, no names listed)
     #               false = train on every column in data.sensor_columns
-    apply_filter: true
+    apply_filter: false
     scoring: average_precision                   # metric that permutation importance measures
     validation_size: 0.25                        # part of the TRAIN set used to measure importance
     n_repeats: 10                                # how many times each column is shuffled
