@@ -106,37 +106,21 @@ hist_gradient_boosting:
     output_dir: outputs                          # model, metrics and charts are written here
     figure_dpi: 130
 # ---------------------------------------------------------------------------
-# Random Forest model — used by src/machine_learning_2/machine_learning_2.py
-# Data cleaning and the temperature fill / threshold flags come from the shared
-# `data` and `preprocessing` sections above, so nothing about them is repeated here.
+# Random Forest model - used by src/machine_learning_2/machine_learning_2.py
+# Cleaning, the temperature fill and the flags come from the shared sections above.
 # ---------------------------------------------------------------------------
 random_forest:
   test_size: 0.2            # share of rows held out for the final test
   random_state: 42          # same seed as the other models -> same test rows, fair comparison
-  cv_folds: 3               # stratified folds used while tuning (a forest is slower than one tree)
-  n_jobs: -1                # CPU cores the forest may use (-1 = all of them)
-  tuning:
-    enabled: true           # false = train once with `defaults` below
-    search: random          # random = try n_iter random combinations; grid = try every combination
-    n_iter: 15              # only used when search is random
-    scoring: f1             # metric to optimise: f1, f2, recall, precision or average_precision
-    param_grid:
-      n_estimators: [100, 200, 300]           # number of trees that vote
-      max_depth: [6, 10, 16, null]            # null = grow each tree until its leaves are pure
-      min_samples_leaf: [1, 5, 20]            # smallest group of rows a leaf may hold
-      max_features: [sqrt, 0.5, 1.0]          # share of columns each split may look at
-      class_weight: [null, balanced, balanced_subsample]
-  repeated_cv:              # re-test the chosen settings on many different splits
-    enabled: true
-    n_splits: 5
-    n_repeats: 2
-  defaults:                 # used when tuning is off (or --no-tune)
-    n_estimators: 200
-    max_depth: 10
-    min_samples_leaf: 5
-    max_features: sqrt
-    class_weight: balanced
-  importance:
-    scoring: f1             # score used to measure the drop when a column is shuffled
-    n_repeats: 10           # how many times each column is shuffled
+  cv_folds: 3               # cross-validation folds used while tuning
+  n_iter: 15                # how many random combinations of param_grid to try (best F1 wins)
+  param_grid:
+    n_estimators: [100, 200, 300]           # number of trees that vote
+    max_depth: [6, 10, 16, null]            # null = grow each tree until its leaves are pure
+    min_samples_leaf: [1, 5, 20]            # smallest group of rows a leaf may hold
+    max_features: [sqrt, 0.5, 1.0]          # share of columns each split may look at
+    class_weight: [null, balanced, balanced_subsample]
+  stability_folds: 5        # stability check: split the data 5 ways...
+  stability_repeats: 2      # ...twice -> 10 different tests
+  importance_repeats: 10    # how many times each column is shuffled for permutation importance
   output_dir: saved_model
