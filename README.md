@@ -4,24 +4,22 @@ A machine-learning pipeline that predicts whether a machine needs maintenance (`
 
 ## 1. Group
 
-**Group name:** [GROUP NAME]
+**Group name:4.0gpa** 
 
-| Member | Role |
+| Member |
 |---|---|
-| [MEMBER 1] | [e.g. preprocessing] |
-| [MEMBER 2] | [e.g. Model 1] |
-| [MEMBER 3] | [e.g. Model 2] |
-| [MEMBER 4] | [e.g. Model 3] |
+| Daksh Bhansali |
+| Jin Min |
+| Matthew Tan |
 
 ## 2. Who wrote which `.py` file
 
 | File | Written by | What it does |
 |---|---|---|
-| `src/preprocessing.py` | [NAME] | Loads the raw data, cleans it, and provides `FeatureEngineer` (the shared feature step used by models 2 and 3) |
-| `src/machine_learning_1/machine_learning_1.py` | [NAME] | Model 1: HistGradientBoosting tuned with Optuna |
-| `src/machine_learning_2/machine_learning_2.py` | [NAME] | Model 2: Random Forest tuned with random search |
-| `src/machine_learning_3/machine_learning_3.py` | [NAME] | Model 3: Decision Tree tuned with grid search, also exported to PyTorch |
-| `src/code_assistant.py` | [NAME] | Optional AI chatbot and code autocomplete used from the EDA notebook |
+| `src/machine_learning_1/machine_learning_1.py` | [Daksh Bhansali] | Model 1: HistGradientBoosting tuned with Optuna |
+| `src/machine_learning_2/machine_learning_2.py` | [Jin Min] | Model 2: Random Forest tuned with random search |
+| `src/machine_learning_3/machine_learning_3.py` | [Matthew Tan] | Model 3: Decision Tree tuned with grid search, also exported to PyTorch |
+
 
 ## 3. Project structure
 
@@ -49,8 +47,6 @@ All settings live in `config.yaml`, so hyperparameters, thresholds and the searc
 
 ## 4. How to run the pipeline
 
-### Option A: everything in Docker (recommended)
-
 Requirements: **Docker Desktop** (running) and **bash** (Mac/Linux, or Git Bash / WSL on Windows).
 
 ```bash
@@ -63,30 +59,19 @@ The script runs these steps in order:
 2. `eda` starts JupyterLab in the background at http://localhost:8888.
 3. `machine_learning_1`, `machine_learning_2` and `machine_learning_3` run one after the other. One failing model does not stop the others, and the script lists any failures at the end.
 
-Results are written to `saved_model/` and `outputs/` on your computer. Model 1 takes about 5 minutes (30 Optuna trials), model 2 about 1 minute.
+Results are written to `saved_model/` and `outputs/` on your computer. Model 1 takes about 5 minutes (30 Optuna trials), model 2/model 3 about 1 minute.
 
 To run a single step:
 
 ```bash
 docker compose run --build --rm preprocessing
+docker compose up --build -d eda
+docker compose run --build --rm machine_learning_1
+docker compose run --build --rm machine_learning_2
 docker compose run --build --rm machine_learning_3
 ```
 
 If `bash run.sh` fails with `$'\r': command not found`, the file has Windows line endings. The repo's `.gitattributes` prevents this; to fix a local copy run `sed -i 's/\r$//' run.sh`.
-
-### Option B: without Docker
-
-Use Python 3.11 or newer, from the project folder:
-
-```bash
-pip install -r requirements2.txt         # use requirements1.txt / requirements3.txt for the other models
-python src/preprocessing.py --config config.yaml
-python src/machine_learning_1/machine_learning_1.py
-python src/machine_learning_2/machine_learning_2.py          # add --no-tune to skip tuning
-python src/machine_learning_3/machine_learning_3.py
-```
-
-Run preprocessing first. Model 3 needs `torch` (listed in `requirements3.txt`) only for the optional `.pt` export (`export_pt` in `config.yaml`).
 
 ## 5. How to start the Docker development environment
 
@@ -102,14 +87,14 @@ To work on a model, `docker compose run --build --rm machine_learning_N` rebuild
 
 ### Optional: AI code assistant
 
-`src/code_assistant.py` adds a chatbot and code autocomplete to the notebook (section 1.1 of `eda.ipynb`). It is optional: without it, the notebook still runs and the helpers say the assistant is not set up. It needs the extra packages `requests` and `pyyaml`, and it only works when the notebook is run on your own computer (the Docker EDA container does not include `src/`).
+`src/code_assistant.py` adds a chatbot and code autocomplete to the notebook (section 1.1 of `eda.ipynb`). 
 
 Create `assistant_config.yaml` in the project root (the file is in `.gitignore`, so your key is never pushed):
 
 ```yaml
-endpoint: https://api.groq.com/openai/v1/chat/completions   # any OpenAI-compatible chat endpoint
-model: openai/gpt-oss-20b
-api_key: PUT-YOUR-API-KEY-HERE
+endpoint: # any OpenAI-compatible chat endpoint
+model: 
+api_key: 
 reasoning_effort: low       # only for reasoning models
 chat_max_tokens: 1500
 complete_max_tokens: 600
