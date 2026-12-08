@@ -30,6 +30,8 @@ services:
         FROM python:3.11-slim
         WORKDIR /app
         COPY requirements.txt .
+        COPY src/code_assistant.py src/code_assistant.py
+        COPY assistant_config.yaml .
         RUN pip install --no-cache-dir -r requirements.txt jupyterlab
         COPY eda.ipynb .
     ports:
