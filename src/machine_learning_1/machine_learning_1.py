@@ -53,6 +53,7 @@ def load_config(path: str) -> dict:
         with open(path, encoding="utf-8") as file:
             config = yaml.safe_load(file)
         settings = {name: config["hist_gradient_boosting"][name] for name in SECTIONS}
+        settings["threshold"] = config["evaluation"]["threshold"]  # shared by every model
         settings["data"] = {
             "path": config["data"]["clean_path"],
             "target": config["data"]["target"],
@@ -189,11 +190,10 @@ def score_trial(trial: optuna.Trial, settings: dict, X_train: pd.DataFrame,
     options = settings["optuna"]
     goal = options["objective"]
 
-    # One value for every hyper-parameter in the search_space of config.yaml, then the threshold.
+    # One value for every hyper-parameter in the search_space of config.yaml.
     params = {name: suggest_param(trial, name, spec)
               for name, spec in options["search_space"].items()}
-    limits = options["threshold"]
-    threshold = trial.suggest_float("threshold", limits["low"], limits["high"])
+    threshold = settings["threshold"]  # the shared threshold is fixed, not tuned
 
     # Every training row gets a probability from a model that did not see that row.
     # (cross_val_predict returns two columns; [:, 1] is the "needs maintenance" one.)
@@ -241,9 +241,8 @@ def tune(settings: dict, X_train: pd.DataFrame,
     study.optimize(lambda trial: score_trial(trial, settings, X_train, y_train),
                    n_trials=options["n_trials"], timeout=options["timeout_seconds"])
 
-    # The threshold was tuned together with the model settings but is not one of them.
     best_params = dict(study.best_params)
-    threshold = best_params.pop("threshold")
+    threshold = settings["threshold"]
     log.info("Best trial: #%d with score %.4f and threshold %.3f",
              study.best_trial.number + 1, study.best_value, threshold)
     return best_params, threshold, study

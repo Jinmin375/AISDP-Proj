@@ -52,6 +52,13 @@ def load_clean_data(config):
     return df.drop(columns=target), df[target]
 
 
+def at_threshold(metric, threshold):
+    """A scorer that flags a row when its probability is at least the shared threshold, then applies `metric`."""
+    def scorer(model, X, y):
+        return metric(y, model.predict_proba(X)[:, 1] >= threshold)
+    return scorer
+
+
 def build_model(config, seed):
     """FeatureEngineer and the forest in one pipeline, so the median is learned from training data only."""
     return Pipeline([
@@ -60,12 +67,13 @@ def build_model(config, seed):
     ])
 
 
-def tune(model, X_train, y_train, cfg):
+def tune(model, X_train, y_train, cfg, threshold):
     """Try n_iter random combinations from param_grid with cross-validation, then refit the best one (best F1)."""
     grid = {f"forest__{name}": values for name, values in cfg["param_grid"].items()}
     folds = StratifiedKFold(cfg["cv_folds"], shuffle=True, random_state=cfg["random_state"])
     search = RandomizedSearchCV(model, grid, n_iter=cfg["n_iter"], cv=folds,
-                                scoring=["f1", "recall", "precision"], refit="f1",
+                                scoring={"f1": at_threshold(f1_score, threshold), "recall": at_threshold(recall_score, threshold),
+                                     "precision": at_threshold(precision_score, threshold)}, refit="f1",
                                 random_state=cfg["random_state"], verbose=1)
     search.fit(X_train, y_train)
     best = {k.replace("forest__", ""): v for k, v in search.best_params_.items()}
@@ -84,17 +92,18 @@ def tuning_table(search):
     return table.sort_values("rank", kind="stable").reset_index(drop=True)
 
 
-def evaluate(model, X_test, y_test):
-    """Score the model on rows it has never seen."""
-    pred = model.predict(X_test)
+def evaluate(model, X_test, y_test, threshold):
+    """Score the model on rows it has never seen, flagging a row when probability >= threshold."""
+    pred = model.predict_proba(X_test)[:, 1] >= threshold
     return {
+        "threshold": threshold,
         "recall": round(recall_score(y_test, pred), 4),        # share of real failures we caught
         "precision": round(precision_score(y_test, pred), 4),  # share of alerts that were real
         "f1": round(f1_score(y_test, pred), 4),                # balance of the two
     }
 
 
-def check_stability(model, X, y, cfg):
+def check_stability(model, X, y, cfg, threshold):
     """
     Re-test the chosen settings on many different train/test splits.
 
@@ -103,7 +112,9 @@ def check_stability(model, X, y, cfg):
     """
     folds = RepeatedStratifiedKFold(n_splits=cfg["stability_folds"], n_repeats=cfg["stability_repeats"],
                                     random_state=cfg["random_state"])
-    scores = cross_validate(clone(model), X, y, cv=folds, scoring=["recall", "precision", "f1"])
+    scores = cross_validate(clone(model), X, y, cv=folds, scoring={"recall": at_threshold(recall_score, threshold),
+                                                           "precision": at_threshold(precision_score, threshold),
+                                                           "f1": at_threshold(f1_score, threshold)})
     stability = {}
     for metric in ("recall", "precision", "f1"):
         values = scores[f"test_{metric}"]
@@ -112,7 +123,7 @@ def check_stability(model, X, y, cfg):
     return stability
 
 
-def explain(model, X_test, y_test, cfg, out):
+def explain(model, X_test, y_test, cfg, out, threshold):
     """
     Which features matter most, measured two ways and saved as charts:
       * forest importance      - built in: how much each feature helped the trees split the data
@@ -123,7 +134,7 @@ def explain(model, X_test, y_test, cfg, out):
     names = list(model.named_steps["features"].transform(X_test.head()).columns)  # 5 sensors + 3 flags
     forest_importance = pd.Series(forest.feature_importances_, index=names).sort_values()
 
-    shuffled = permutation_importance(model, X_test, y_test, scoring="f1",
+    shuffled = permutation_importance(model, X_test, y_test, scoring=at_threshold(f1_score, threshold),
                                       n_repeats=cfg["importance_repeats"], random_state=cfg["random_state"])
     permutation = pd.Series(shuffled.importances_mean, index=X_test.columns).sort_values()
 
@@ -138,8 +149,9 @@ def explain(model, X_test, y_test, cfg, out):
 
     # Confusion matrix: how many test rows were predicted right and wrong.
     fig, ax = plt.subplots(figsize=(5, 4))
-    ConfusionMatrixDisplay.from_estimator(model, X_test, y_test, ax=ax, colorbar=False, values_format=",",
-                                          display_labels=["no maintenance", "maintenance"])
+    flagged = model.predict_proba(X_test)[:, 1] >= threshold
+    ConfusionMatrixDisplay.from_predictions(y_test, flagged, ax=ax, colorbar=False, values_format=",",
+                                            display_labels=["no maintenance", "maintenance"])
     ax.set_title("Random Forest - test rows")
     plt.tight_layout()
     fig.savefig(out / "random_forest_confusion_matrix.png", dpi=130)
@@ -151,6 +163,7 @@ def explain(model, X_test, y_test, cfg, out):
 def main():
     config = load_config("config.yaml")
     cfg = config["random_forest"]
+    threshold = config["evaluation"]["threshold"]  # the same decision threshold for every model
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
 
@@ -159,18 +172,18 @@ def main():
         X, y, test_size=cfg["test_size"], stratify=y, random_state=cfg["random_state"])
     print(f"Train rows: {len(X_train):,}   Test rows: {len(X_test):,}")
 
-    search = tune(build_model(config, cfg["random_state"]), X_train, y_train, cfg)
+    search = tune(build_model(config, cfg["random_state"]), X_train, y_train, cfg, threshold)
     model = search.best_estimator_
 
     results = {"best_settings": {k.replace("forest__", ""): v for k, v in search.best_params_.items()}}
-    results["test"] = evaluate(model, X_test, y_test)
+    results["test"] = evaluate(model, X_test, y_test, threshold)
     print("\nTest results:", results["test"])
 
     print("\nStability over many splits:")
-    results["stability"] = check_stability(model, X, y, cfg)
-    results["importance"] = explain(model, X_test, y_test, cfg, out)
+    results["stability"] = check_stability(model, X, y, cfg, threshold)
+    results["importance"] = explain(model, X_test, y_test, cfg, out, threshold)
 
-    joblib.dump(model, out / "random_forest.joblib")
+    joblib.dump({"model": model, "threshold": threshold}, out / "random_forest.joblib")
     tuning_table(search).to_csv(out / "random_forest_tuning_results.csv", index=False, encoding="utf-8-sig")
     (out / "random_forest_metrics.json").write_text(json.dumps(results, indent=2))
     print(f"\nSaved the model, results and charts to {out}/")
