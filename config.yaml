@@ -33,7 +33,7 @@ preprocessing:
     rul_warning: 50             # hours — anomalies only happen below this
 
   # Strategy used to fill missing temperature values ("median" or "mean").
-  impute_strategy: median
+  impute_strategy: mean
 
 # One decision threshold shared by every model: flag a row as "maintenance required"
 # when its predicted probability is at least this value. It is fixed, not tuned.
@@ -90,6 +90,9 @@ hist_gradient_boosting:
       min_precision: 0.90                        # recall is capped near 0.75 by the data, so a lower floor (0.90) only
                                                  # buys ~0.003 more recall for ~90 extra false alarms
       penalty_weight: 5.0
+    threshold:                                   # decision threshold is tuned too
+      low: 0.10
+      high: 0.90
     search_space:                                # HistGradientBoosting hyper-parameters
       learning_rate: {low: 0.02, high: 0.3, log: true}
       max_iter: {low: 100, high: 300}

@@ -42,7 +42,16 @@ services:
     command: >
       jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
       --ServerApp.token='' --ServerApp.password='' --ServerApp.root_dir=/app
-  
+    # Scores readings with the saved decision tree. Run machine_learning_3 first.
+  predict:
+    profiles: ["predict"]
+    build:
+      context: .
+      dockerfile: src/prediction/Dockerfile
+    volumes:
+      - ./data:/app/data
+      - ./saved_model:/app/saved_model
+      - ./predictions:/app/predictions
   preprocessing:
     profiles: ["prep"]
     build:

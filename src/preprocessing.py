@@ -3,7 +3,7 @@ Data loading, cleaning and feature engineering for the predictive-maintenance pi
 
 Every step here comes from a finding in eda.ipynb:
   * vibration values below zero are a sign error  -> take the absolute value   (EDA 2.3)
-  * temperature is missing completely at random    -> fill with the median     (EDA 2.2)
+  * temperature is missing completely at random    -> fill with the mean       (EDA 2.2)
   * temperature and vibration act as thresholds,
     not straight lines                             -> add yes/no flag features (EDA 5, 9)
   * some derived columns leak the target           -> leave them out           (EDA 6)
@@ -16,14 +16,14 @@ Typical use inside the pipeline:
 
     config = load_config("config.yaml")
     df = load_data(config["data"]["raw_path"])
-    df = clean_data(df, config)             # 5 sensor columns + the target
+    df = clean_data(df, config)             # 5 sensor columns + the target, no missing values
 
     target = config["data"]["target"]
     X, y = df.drop(columns=target), df[target]
     # ... train/test split ...
-    prep = FeatureEngineer(config)
-    X_train = prep.fit_transform(X_train)   # learns the median from training data only
-    X_test  = prep.transform(X_test)        # reuses the training median (no leakage)
+    prep = FeatureEngineer(config)          # optional: adds the yes/no flag columns
+    X_train = prep.fit_transform(X_train)
+    X_test  = prep.transform(X_test)
 
 Run this file directly to write the cleaned CSV:
 
@@ -58,8 +58,9 @@ def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
     Fix data errors and keep only the sensor columns and the target.
 
-    These steps do not learn anything from the data, so they are safe to run
-    on the full dataset before the train/test split.
+    Missing temperatures are filled with the mean (or median) of the kept rows, as set by
+    preprocessing.impute_strategy. That value is calculated on the whole dataset, before the
+    train/test split, so the test rows have a tiny influence on it.
 
     Args:
         df (pd.DataFrame): The raw readings, with every column.
@@ -79,6 +80,12 @@ def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     # so no model can learn them from the sensors (EDA 6.4).
     if config["preprocessing"]["remove_failed_machines"]:
         df, _ = split_failed_machines(df, config)
+
+    # The missing temperatures are random (EDA 2.2), so one typical value is a fair fill.
+    strategy = config["preprocessing"]["impute_strategy"]
+    if strategy not in ("mean", "median"):
+        raise ValueError(f"Unknown impute_strategy: {strategy!r} (use 'mean' or 'median')")
+    df["temperature"] = df["temperature"].fillna(df["temperature"].agg(strategy))
 
     # Keep only the sensors and the target. Every other column leaks the target or
     # carries no signal (EDA 6.5, 7), so it is dropped.
@@ -147,7 +154,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
 
 def main() -> None:
-    """Clean the raw CSV and save it, leaving temperature unfilled for the pipeline to impute."""
+    """Clean the raw CSV (missing temperatures filled) and save it."""
     parser = argparse.ArgumentParser(description="Clean the raw machine readings CSV.")
     parser.add_argument("--config", default="config.yaml", help="Path to the YAML config file.")
     args = parser.parse_args()
