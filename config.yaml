@@ -60,40 +60,40 @@ decision_tree:
   # ---------------------------------------------------------------------------
 hist_gradient_boosting:
   split:
-    test_size: 0.2                               # share of rows held out for the final test
-    random_state: 42
+    test_size: 0.2            # LAST 20% of the timeline is the test set (split by time)
+    random_state: 42          # only used by the importance check
+
+  features:                   # built from each machine's own past readings only
+    use_machine_id: true
+    time_series: true         # hour, day of week, previous reading, rolling mean, recent failures
+    lag_window: 5
+    failure_window: 10
+
+  rule:
+    tree_on_failed: false     # false = model learns from non-failed rows only
+                              # true  = model also trains on the failed rows
 
   feature_importance:
-    # QUICK SWITCH: true  = drop every column whose importance is below min_importance (automatic, no names listed)
-    #               false = train on every column in data.sensor_columns
-    apply_filter: false
-    scoring: average_precision                   # metric that permutation importance measures
-    validation_size: 0.25                        # part of the TRAIN set used to measure importance
-    n_repeats: 10                                # how many times each column is shuffled
-    min_importance: 0.01                         # columns scoring at or below this are dropped (humidity, pressure and
-                                                 # energy score ~0; temperature ~0.68, vibration ~0.17)
+    apply_filter: false       # true = drop columns below min_importance
+    scoring: average_precision
+    validation_size: 0.25
+    n_repeats: 10
+    min_importance: 0.01
 
-  # Fixed (not tuned) settings passed straight to HistGradientBoostingClassifier
-  model:
-    early_stopping: false                        # so Optuna's max_iter is really used
+  model:                      # fixed settings passed to HistGradientBoostingClassifier
+    early_stopping: false
     random_state: 42
+    categorical_features: from_dtype   # machine_id is read as a category
 
   optuna:
-    n_trials: 30                                 # more trials = better search but slower
-    timeout_seconds: null                        # e.g. 600 to stop after 10 minutes; null = no limit
-    cv_folds: 5                                  # stratified folds used inside each trial
+    n_trials: 30
+    timeout_seconds: null
+    cv_folds: 5               # time-ordered folds
     seed: 42
-    # Optimising recall alone is trivial (flag every row => recall 1.0), so the objective is
-    #   score = recall - penalty_weight * max(0, min_precision - precision)
-    # i.e. "catch as many failures as possible while keeping precision above min_precision".
     objective:
-      min_precision: 0.90                        # recall is capped near 0.75 by the data, so a lower floor (0.90) only
-                                                 # buys ~0.003 more recall for ~90 extra false alarms
+      min_precision: 0.90
       penalty_weight: 5.0
-    threshold:                                   # decision threshold is tuned too
-      low: 0.10
-      high: 0.90
-    search_space:                                # HistGradientBoosting hyper-parameters
+    search_space:
       learning_rate: {low: 0.02, high: 0.3, log: true}
       max_iter: {low: 100, high: 300}
       max_leaf_nodes: {low: 8, high: 64}
@@ -102,13 +102,12 @@ hist_gradient_boosting:
       l2_regularization: {low: 0.000001, high: 10.0, log: true}
       class_weight: [null, balanced]
 
-  # Bias / variance check: compares recall on the training rows with cross-validation recall.
   bias_variance:
-    max_gap: 0.05                                # training recall this far above cross-validation recall = overfitting
-    min_recall: 0.70                             # cross-validation recall below this = underfitting (the model is too weak)
+    max_gap: 0.05
+    min_recall: 0.70
 
   output:
-    output_dir: outputs                          # model, metrics and charts are written here
+    output_dir: outputs
     figure_dpi: 130
 # ---------------------------------------------------------------------------
 # Random Forest model - used by src/machine_learning_2/machine_learning_2.py

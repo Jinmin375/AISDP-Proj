@@ -8,15 +8,21 @@ Every step here comes from a finding in eda.ipynb:
     not straight lines                             -> add yes/no flag features (EDA 5, 9)
   * some derived columns leak the target           -> leave them out           (EDA 6)
   * machines already in failure look normal to
-    every sensor                                   -> leave them out           (EDA 6.4)
+    every sensor                                   -> keep machine_status, so a rule
+                                                      (status == 2) can answer for them (EDA 6.4)
 
-The cleaned CSV holds only the 5 sensor columns and the maintenance_required target.
+The cleaned CSV keeps EVERY row and holds only these columns:
+    timestamp, machine_id, the 5 sensors, machine_status, maintenance_required (target)
+
+Model 1 trains on this whole table (time series, machine ids and failed machines included).
+Models 2 and 3 use the 5 sensors only; sensor_table() gives them that view.
 
 Typical use inside the pipeline:
 
     config = load_config("config.yaml")
     df = load_data(config["data"]["raw_path"])
-    df = clean_data(df, config)             # 5 sensor columns + the target, no missing values
+    df = clean_data(df, config)             # all rows; time, machine, 5 sensors (no gaps), machine_status, target
+    df = sensor_table(df, config)           # models 2 and 3: failed rows out, 5 sensors + target
 
     target = config["data"]["target"]
     X, y = df.drop(columns=target), df[target]
@@ -56,10 +62,10 @@ def load_data(path: str | Path) -> pd.DataFrame:
 
 def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
-    Fix data errors and keep only the sensor columns and the target.
+    Fix data errors and keep only the columns the models need. No row is removed.
 
-    Missing temperatures are filled with the mean (or median) of the kept rows, as set by
-    preprocessing.impute_strategy. That value is calculated on the whole dataset, before the
+    Missing temperatures are filled with the mean (or median) of all rows, as set by
+    preprocessing.impute_strategy. That value is calculated on the whole dataset, before any
     train/test split, so the test rows have a tiny influence on it.
 
     Args:
@@ -67,8 +73,8 @@ def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         config (dict): The loaded config.yaml.
 
     Returns:
-        pd.DataFrame: The columns listed in data.sensor_columns plus the target. Machines
-            already in failure are left out when preprocessing.remove_failed_machines is true.
+        pd.DataFrame: In time order: timestamp, machine_id, the sensor columns, machine_status
+            (2 = machine already in failure) and the target.
 
     """
     df = df.copy()
@@ -76,38 +82,54 @@ def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     # Negative vibration is a sign error, not a real reading (EDA 2.3).
     df["vibration"] = df["vibration"].abs()
 
-    # Machines already in failure always need maintenance but look normal to every sensor,
-    # so no model can learn them from the sensors (EDA 6.4).
-    if config["preprocessing"]["remove_failed_machines"]:
-        df, _ = split_failed_machines(df, config)
-
     # The missing temperatures are random (EDA 2.2), so one typical value is a fair fill.
     strategy = config["preprocessing"]["impute_strategy"]
     if strategy not in ("mean", "median"):
         raise ValueError(f"Unknown impute_strategy: {strategy!r} (use 'mean' or 'median')")
     df["temperature"] = df["temperature"].fillna(df["temperature"].agg(strategy))
 
-    # Keep only the sensors and the target. Every other column leaks the target or
-    # carries no signal (EDA 6.5, 7), so it is dropped.
-    return df[config["data"]["sensor_columns"] + [config["data"]["target"]]]
+    # Keep the time, the machine, the sensors, the status and the target. Every other column
+    # leaks the target or carries no signal (EDA 6.5, 7), so it is dropped.
+    keep = (["timestamp", "machine_id"] + config["data"]["sensor_columns"]
+            + ["machine_status", config["data"]["target"]])
+    return df.sort_values(["timestamp", "machine_id"])[keep].reset_index(drop=True)
 
 
 def split_failed_machines(df: pd.DataFrame, config: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Separate machines that have already failed from the rest.
+    Separate machines that have already failed (machine_status == 2) from the rest.
 
-    Returns (model_df, failed_df):
-      * model_df  - idle/running machines; the ML model predicts these.
-                    machine_status is removed because it is no longer informative.
-      * failed_df - machines already in failure; they always need maintenance,
-                    so a simple rule handles them instead of the model.
+    Args:
+        df (pd.DataFrame): The output of clean_data.
+        config (dict): The loaded config.yaml.
+
+    Returns:
+        tuple[pd.DataFrame, pd.DataFrame]: (model_df, failed_df):
+          * model_df  - idle/running machines; the ML model predicts these.
+          * failed_df - machines already in failure; they always need maintenance, so a simple
+                        rule handles them instead of the model.
+
     """
-    failed_value = config["preprocessing"]["failed_status_value"]
-    is_failed = df["machine_status"] == failed_value
+    is_failed = df["machine_status"] == config["preprocessing"]["failed_status_value"]
+    return df.loc[~is_failed].reset_index(drop=True), df.loc[is_failed].reset_index(drop=True)
 
-    model_df = df.loc[~is_failed].drop(columns="machine_status").reset_index(drop=True)
-    failed_df = df.loc[is_failed].reset_index(drop=True)
-    return model_df, failed_df
+
+def sensor_table(df: pd.DataFrame, config: dict) -> pd.DataFrame:
+    """
+    The view used by models 2 and 3: the 5 sensors and the target, without failed machines.
+
+    Args:
+        df (pd.DataFrame): The output of clean_data.
+        config (dict): The loaded config.yaml.
+
+    Returns:
+        pd.DataFrame: The sensor columns plus the target. Rows of machines already in failure are
+            removed when preprocessing.remove_failed_machines is true.
+
+    """
+    if config["preprocessing"]["remove_failed_machines"]:
+        df, _ = split_failed_machines(df, config)
+    return df[config["data"]["sensor_columns"] + [config["data"]["target"]]].reset_index(drop=True)
 
 
 def predict_failed_rule(failed_df: pd.DataFrame) -> pd.Series:
@@ -154,7 +176,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
 
 def main() -> None:
-    """Clean the raw CSV (missing temperatures filled) and save it."""
+    """Clean the raw CSV (every row kept) and save it."""
     parser = argparse.ArgumentParser(description="Clean the raw machine readings CSV.")
     parser.add_argument("--config", default="config.yaml", help="Path to the YAML config file.")
     args = parser.parse_args()
@@ -166,7 +188,7 @@ def main() -> None:
     out_path = Path(config["data"]["clean_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     clean.to_csv(out_path, index=False)
-    print(f"Saved {len(clean):,} rows x {clean.shape[1]} columns to {out_path}")
+    print(f"Saved {len(clean):,} rows x {clean.shape[1]} columns to {out_path}: {list(clean.columns)}")
 
 
 if __name__ == "__main__":
