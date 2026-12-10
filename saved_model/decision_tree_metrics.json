@@ -3,33 +3,33 @@
   "best_settings": {
     "class_weight": null,
     "criterion": "gini",
-    "max_depth": 6,
+    "max_depth": 5,
     "min_samples_leaf": 1
   },
   "test": {
-    "recall": 0.8694,
+    "recall": 0.8696,
     "precision": 1.0,
-    "f1": 0.9301,
-    "pr_auc": 0.9229,
-    "caught": 3461,
-    "missed": 520,
+    "f1": 0.9303,
+    "pr_auc": 0.9189,
+    "caught": 3462,
+    "missed": 519,
     "false_alarms": 0,
     "correct_no": 16019
   },
   "overfitting_check": {
-    "train_recall": 0.8754,
+    "train_recall": 0.8753,
     "cv_recall": 0.8756,
     "verdict": "good fit: training and cross-validation recall are close and high enough"
   },
   "feature_importance": {
-    "machine_status": 0.5356,
-    "temperature": 0.3312,
-    "vibration": 0.133,
-    "humidity": 0.0001,
-    "energy_consumption": 0.0,
+    "machine_status": 0.5357,
+    "temperature": 0.3281,
+    "vibration_over_80": 0.1328,
+    "temp_missing": 0.0032,
+    "vibration": 0.0003,
     "pressure": 0.0,
-    "vibration_over_80": 0.0,
-    "temp_over_90": 0.0,
-    "temp_missing": 0.0
+    "energy_consumption": 0.0,
+    "humidity": 0.0,
+    "temp_over_90": 0.0
   }
 }

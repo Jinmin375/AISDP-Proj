@@ -9,36 +9,36 @@
   },
   "test": {
     "recall": 0.8694,
-    "precision": 0.9971,
-    "f1": 0.9289,
+    "precision": 0.9977,
+    "f1": 0.9291,
     "caught": 3461,
     "missed": 520,
-    "false_alarms": 10,
-    "correct_no": 16009
+    "false_alarms": 8,
+    "correct_no": 16011
   },
   "test_working_machines_only": {
     "recall": 0.734,
-    "precision": 0.9931,
-    "f1": 0.8441,
+    "precision": 0.9945,
+    "f1": 0.8446,
     "caught": 1435,
     "missed": 520,
-    "false_alarms": 10,
-    "correct_no": 16009
+    "false_alarms": 8,
+    "correct_no": 16011
   },
   "overfitting_check": {
-    "train_recall": 0.8911,
-    "cv_recall": 0.8748,
+    "train_recall": 0.8928,
+    "cv_recall": 0.8749,
     "verdict": "good fit"
   },
   "feature_importance": {
-    "machine_status": 0.4084,
-    "temperature": 0.2821,
-    "vibration": 0.1835,
-    "temp_over_90": 0.0862,
-    "humidity": 0.0146,
-    "pressure": 0.0118,
-    "energy_consumption": 0.0116,
-    "vibration_over_80": 0.0017,
-    "temp_missing": 0.0
+    "machine_status": 0.4115,
+    "temperature": 0.2532,
+    "vibration": 0.1815,
+    "temp_over_90": 0.1005,
+    "temp_missing": 0.0147,
+    "humidity": 0.013,
+    "energy_consumption": 0.0112,
+    "pressure": 0.011,
+    "vibration_over_80": 0.0035
   }
 }

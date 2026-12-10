@@ -1,29 +1,17 @@
 |--- machine_status <= 1.50
 |   |--- temperature <= 90.01
-|   |   |--- vibration <= 80.01
-|   |   |   |--- temperature <= 74.95
+|   |   |--- vibration_over_80 <= 0.50
+|   |   |   |--- temp_missing <= 0.50
 |   |   |   |   |--- vibration <= 79.99
-|   |   |   |   |   |--- energy_consumption <= 4.56
-|   |   |   |   |   |   |--- class: 0
-|   |   |   |   |   |--- energy_consumption >  4.56
-|   |   |   |   |   |   |--- class: 0
+|   |   |   |   |   |--- class: 0
 |   |   |   |   |--- vibration >  79.99
-|   |   |   |   |   |--- temperature <= 73.26
-|   |   |   |   |   |   |--- class: 1
-|   |   |   |   |   |--- temperature >  73.26
-|   |   |   |   |   |   |--- class: 0
-|   |   |   |--- temperature >  74.95
-|   |   |   |   |--- temperature <= 75.04
-|   |   |   |   |   |--- vibration <= 79.92
-|   |   |   |   |   |   |--- class: 0
-|   |   |   |   |   |--- vibration >  79.92
-|   |   |   |   |   |   |--- class: 1
-|   |   |   |   |--- temperature >  75.04
-|   |   |   |   |   |--- humidity <= 30.01
-|   |   |   |   |   |   |--- class: 1
-|   |   |   |   |   |--- humidity >  30.01
-|   |   |   |   |   |   |--- class: 0
-|   |   |--- vibration >  80.01
+|   |   |   |   |   |--- class: 0
+|   |   |   |--- temp_missing >  0.50
+|   |   |   |   |--- vibration <= 79.88
+|   |   |   |   |   |--- class: 0
+|   |   |   |   |--- vibration >  79.88
+|   |   |   |   |   |--- class: 1
+|   |   |--- vibration_over_80 >  0.50
 |   |   |   |--- class: 1
 |   |--- temperature >  90.01
 |   |   |--- class: 1

@@ -3,7 +3,8 @@ Data loading, cleaning and feature engineering for the predictive-maintenance pi
 
 Every step here comes from a finding in eda.ipynb:
   * vibration values below zero are a sign error  -> take the absolute value   (EDA 2.3)
-  * temperature is missing completely at random    -> fill with the mean       (EDA 2.2)
+  * temperature is missing completely at random    -> fill with the median/mean, learned from the
+                                                      TRAINING rows only, after the split (EDA 2.2)
   * temperature and vibration act as thresholds,
     not straight lines                             -> add yes/no flag features (EDA 5, 9)
   * some derived columns leak the target           -> leave them out           (EDA 6)
@@ -21,13 +22,13 @@ Typical use inside the pipeline:
 
     config = load_config("config.yaml")
     df = load_data(config["data"]["raw_path"])
-    df = clean_data(df, config)             # all rows; time, machine, 5 sensors (no gaps), machine_status, target
+    df = clean_data(df, config)             # all rows; time, machine, 5 sensors, machine_status, target
     df = sensor_table(df, config)           # models 2 and 3: failed rows out, 5 sensors + target
 
     target = config["data"]["target"]
     X, y = df.drop(columns=target), df[target]
     # ... train/test split ...
-    prep = FeatureEngineer(config)          # optional: adds the yes/no flag columns
+    prep = FeatureEngineer(config)          # fills temperature (training rows only) + adds the flag columns
     X_train = prep.fit_transform(X_train)
     X_test  = prep.transform(X_test)
 
@@ -64,9 +65,9 @@ def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
     Fix data errors and keep only the columns the models need. No row is removed.
 
-    Missing temperatures are filled with the mean (or median) of all rows, as set by
-    preprocessing.impute_strategy. That value is calculated on the whole dataset, before any
-    train/test split, so the test rows have a tiny influence on it.
+    Missing temperatures are NOT filled here. They stay empty in the cleaned CSV and FeatureEngineer
+    fills them later, with a value learned from the training rows only (after the train/test split),
+    so the test rows never influence it.
 
     Args:
         df (pd.DataFrame): The raw readings, with every column.
@@ -81,12 +82,6 @@ def clean_data(df: pd.DataFrame, config: dict) -> pd.DataFrame:
 
     # Negative vibration is a sign error, not a real reading (EDA 2.3).
     df["vibration"] = df["vibration"].abs()
-
-    # The missing temperatures are random (EDA 2.2), so one typical value is a fair fill.
-    strategy = config["preprocessing"]["impute_strategy"]
-    if strategy not in ("mean", "median"):
-        raise ValueError(f"Unknown impute_strategy: {strategy!r} (use 'mean' or 'median')")
-    df["temperature"] = df["temperature"].fillna(df["temperature"].agg(strategy))
 
     # Keep the time, the machine, the sensors, the status and the target. Every other column
     # leaks the target or carries no signal (EDA 6.5, 7), so it is dropped.
