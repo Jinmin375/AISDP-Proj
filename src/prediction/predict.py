@@ -8,10 +8,10 @@ For every reading:
     (decision_tree.pt), after the same preparation as in training: vibration made positive
     (EDA 2.3) and the missing temperature filled with the value learned from the training rows
 
-The input is data/predict.csv: raw readings in the same format as data/proj_machine_readings.csv.
-It needs the sensor columns and, for the failure rule, machine_status. If it also has
-maintenance_required, the predictions are scored. The predictions are saved to
-outputs/predictions.csv. Run it from the project folder, after machine_learning_3 has saved
+The input is data/predict.csv: readings in the same format as data/clean_machine_readings.csv.
+It needs the sensor columns and machine_status. If it also has
+maintenance_required, it is left as it is. The predictions are saved to
+predictions/predictions.csv. Run it from the project folder, after machine_learning_3 has saved
 its model:
 
     python src/prediction/predict.py
@@ -26,7 +26,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import confusion_matrix, precision_score, recall_score
 
 # preprocessing.py sits in src/, one folder above this file (in Docker it sits next to it).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -175,31 +174,13 @@ def predict(readings: pd.DataFrame, model: dict, config: dict) -> pd.DataFrame:
     return result
 
 
-def report(result: pd.DataFrame, target: str) -> None:
-    """
-    Print how good the predictions are, for all rows and for the tree's rows alone.
-
-    Args:
-        result (pd.DataFrame): The output of predict, with the true target column.
-        target (str): Name of the true 0/1 column.
-
-    """
-    tree_rows = result[result["decided_by"] == "tree"]
-    for label, rows in [("all readings", result), ("tree readings only", tree_rows)]:
-        truth, predicted = rows[target], rows["predicted_maintenance"]
-        tn, fp, fn, tp = confusion_matrix(truth, predicted, labels=[0, 1]).ravel()
-        print(f"{label}: recall {recall_score(truth, predicted, zero_division=0):.3f} | "
-              f"precision {precision_score(truth, predicted, zero_division=0):.3f} | "
-              f"caught {tp}, missed {fn}, false alarms {fp}, correct 'no' {tn}")
-
-
 def main() -> None:
-    """Read the raw readings, predict, save the predictions and print the summary."""
+    """Read the raw readings, predict, save the predictions."""
     parser = argparse.ArgumentParser(description="Predict maintenance with the decision tree.")
     parser.add_argument("--config", default="config.yaml", help="Path to the YAML config file.")
     parser.add_argument("--input", default="data/predict.csv", help="Raw readings CSV.")
     parser.add_argument("--model", help="decision_tree.pt (default: in decision_tree.output_dir).")
-    parser.add_argument("--output", default="outputs/predictions.csv", help="Predictions CSV.")
+    parser.add_argument("--output", default="predictions/predictions.csv", help="Predictions CSV.")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -211,12 +192,7 @@ def main() -> None:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(output, index=False)
-    print(f"Predicted {len(result):,} readings ({result['decided_by'].value_counts().to_dict()}), "
-          f"{int(result['predicted_maintenance'].sum()):,} need maintenance. Saved to {output}")
-
-    target = config["data"]["target"]
-    if target in result.columns:
-        report(result, target)
+    print(f"Predicted {len(result):,} readings. Saved to {output}")
 
 
 if __name__ == "__main__":
