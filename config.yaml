@@ -123,17 +123,23 @@ hist_gradient_boosting:
 # Cleaning, the temperature fill and the flags come from the shared sections above.
 # ---------------------------------------------------------------------------
 random_forest:
-  test_size: 0.2            # share of rows held out for the final test
-  random_state: 42          # same seed as the other models -> same test rows, fair comparison
-  cv_folds: 3               # cross-validation folds used while tuning
-  n_iter: 15                # how many random combinations of param_grid to try (best F1 wins)
+  test_size: 0.2            # LAST 20% of the timeline is the test set (split by time, same as the decision tree)
+  random_state: 42          # fixed so every run gives the same result
+  forest_on_failed: true    # false = train on the 5 sensors only; machines already in failure are left
+                            #         out and a rule answers for them (honest sensors-only score)
+                            # true  = keep them and add machine_status, so the forest learns the rule too
+  cv_folds: 3               # time-ordered cross-validation folds used while tuning
+  n_iter: 15                # how many random combinations of param_grid to try (best score wins)
+  objective:                # tuning score = recall, minus a penalty if precision falls below min_precision
+    min_precision: 0.90
+    penalty_weight: 5.0
+  bias_variance:            # overfit check: train recall vs cross-validation recall
+    max_gap: 0.05
+    min_recall: 0.70
   param_grid:
     n_estimators: [100, 200, 300]           # number of trees that vote
     max_depth: [6, 10, 16, null]            # null = grow each tree until its leaves are pure
     min_samples_leaf: [1, 5, 20]            # smallest group of rows a leaf may hold
     max_features: [sqrt, 0.5, 1.0]          # share of columns each split may look at
     class_weight: [null, balanced, balanced_subsample]
-  stability_folds: 5        # stability check: split the data 5 ways...
-  stability_repeats: 2      # ...twice -> 10 different tests
-  importance_repeats: 10    # how many times each column is shuffled for permutation importance
   output_dir: saved_model

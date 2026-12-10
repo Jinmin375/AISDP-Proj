@@ -1,48 +1,44 @@
 {
+  "forest_on_failed": true,
   "best_settings": {
     "n_estimators": 100,
     "min_samples_leaf": 1,
-    "max_features": 0.5,
-    "max_depth": 6,
-    "class_weight": null
+    "max_features": 1.0,
+    "max_depth": 16,
+    "class_weight": "balanced"
   },
   "test": {
-    "threshold": 0.5,
-    "recall": 0.7516,
-    "precision": 1.0,
-    "f1": 0.8582
+    "recall": 0.8694,
+    "precision": 0.9971,
+    "f1": 0.9289,
+    "caught": 3461,
+    "missed": 520,
+    "false_alarms": 10,
+    "correct_no": 16009
   },
-  "stability": {
-    "recall": {
-      "mean": 0.7425,
-      "std": 0.0093
-    },
-    "precision": {
-      "mean": 0.9998,
-      "std": 0.0003
-    },
-    "f1": {
-      "mean": 0.8521,
-      "std": 0.0062
-    }
+  "test_working_machines_only": {
+    "recall": 0.734,
+    "precision": 0.9931,
+    "f1": 0.8441,
+    "caught": 1435,
+    "missed": 520,
+    "false_alarms": 10,
+    "correct_no": 16009
   },
-  "importance": {
-    "forest_importance": {
-      "temp_missing": 0.0,
-      "pressure": 0.0002,
-      "energy_consumption": 0.0004,
-      "humidity": 0.0007,
-      "vibration_over_80": 0.1151,
-      "vibration": 0.1684,
-      "temp_over_90": 0.3404,
-      "temperature": 0.3748
-    },
-    "permutation_importance": {
-      "pressure": 0.0,
-      "humidity": 0.0,
-      "energy_consumption": 0.0,
-      "vibration": 0.2176,
-      "temperature": 0.5609
-    }
+  "overfitting_check": {
+    "train_recall": 0.8911,
+    "cv_recall": 0.8748,
+    "verdict": "good fit"
+  },
+  "feature_importance": {
+    "machine_status": 0.4084,
+    "temperature": 0.2821,
+    "vibration": 0.1835,
+    "temp_over_90": 0.0862,
+    "humidity": 0.0146,
+    "pressure": 0.0118,
+    "energy_consumption": 0.0116,
+    "vibration_over_80": 0.0017,
+    "temp_missing": 0.0
   }
 }
