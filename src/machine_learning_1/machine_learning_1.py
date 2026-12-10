@@ -5,7 +5,9 @@ What the script does, in order:
   1. Load the settings from config.yaml and the clean data, in time order.
   2. Split by time: the first 80% of the timeline trains, the last 20% tests.
   3. Tune the model with Optuna. Every trial is scored with cross-validation on the training rows only.
-  4. Train the final model, test it once on the test rows, and save the results.
+  4. Fill the missing temperatures (FeatureEngineer in src/preprocessing.py, as in models 2 and 3):
+     the fill value is learned from the training rows only, then used for the test rows too.
+  5. Train the final model, test it once on the test rows, and save the results.
 
 One rule sits on top of the model: a machine that has already failed (machine_status == 2)
 always needs maintenance, so its probability is set to 1.0.
@@ -19,6 +21,7 @@ To use a different config file, set the CONFIG_PATH environment variable first
 """
 import json
 import os
+import sys
 from pathlib import Path
 
 import joblib
@@ -30,6 +33,9 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import TimeSeriesSplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # lets us import src/preprocessing.py
+from preprocessing import FeatureEngineer  # noqa: E402
 
 # Column names written by src/preprocessing.py. They are fixed by the pipeline, not by us.
 TIME_COLUMN = "timestamp"
@@ -63,6 +69,7 @@ def load_settings(config_path: str) -> dict:
 
     model_config = config["hist_gradient_boosting"]
     settings = {
+        "config": config,                                             # FeatureEngineer reads its own settings from this
         "data_path": config["data"]["clean_path"],
         "target": config["data"]["target"],
         "sensors": config["data"]["sensor_columns"],
@@ -201,7 +208,8 @@ def score_trial(trial: optuna.Trial, X_train: pd.DataFrame, y_train: pd.Series,
 
     Args:
         trial (optuna.Trial): the current Optuna trial, which picks the values to try.
-        X_train (pd.DataFrame): training rows only (the test rows are never used here).
+        X_train (pd.DataFrame): training rows only, with the temperature still missing in places
+            (the test rows are never used here).
         y_train (pd.Series): training labels.
         settings (dict): the dictionary returned by load_settings.
 
@@ -224,10 +232,15 @@ def score_trial(trial: optuna.Trial, X_train: pd.DataFrame, y_train: pd.Series,
     # (its probability stays NaN).
     probability = np.full(len(X_train), np.nan)
     for train_rows, valid_rows in TimeSeriesSplit(settings["cv_folds"]).split(X_train):
+        # Fit the fill value on this fold's training rows only, so the validation rows never influence it.
+        features = FeatureEngineer(settings["config"])
+        X_fold_train = features.fit_transform(X_train.iloc[train_rows])
+        X_fold_valid = features.transform(X_train.iloc[valid_rows])
+
         model = new_model(settings["model_settings"], **params).fit(
-            X_train.iloc[train_rows], y_train.iloc[train_rows])
+            X_fold_train, y_train.iloc[train_rows])
         probability[valid_rows] = predict_probability(
-            model, X_train.iloc[valid_rows], settings["failed_value"])
+            model, X_fold_valid, settings["failed_value"])
 
     scored = ~np.isnan(probability)  # True only for the rows that were predicted in a validation fold
     precision, recall = precision_and_recall(y_train[scored], probability[scored], settings["threshold"])
@@ -246,7 +259,7 @@ def tune(X_train: pd.DataFrame, y_train: pd.Series, settings: dict) -> tuple[dic
     Run the Optuna search.
 
     Args:
-        X_train (pd.DataFrame): training rows.
+        X_train (pd.DataFrame): training rows, before the missing temperatures are filled.
         y_train (pd.Series): training labels.
         settings (dict): the dictionary returned by load_settings.
 
@@ -333,13 +346,14 @@ def evaluate(model: HistGradientBoostingClassifier, X_test: pd.DataFrame, y_test
 # ----------------------------------------------------------------------------
 # Step 4: save the results
 # ----------------------------------------------------------------------------
-def save_results(model: HistGradientBoostingClassifier, best_params: dict, study: optuna.Study,
-                 metrics: dict, model_columns: list[str], settings: dict) -> None:
+def save_results(model: HistGradientBoostingClassifier, features: FeatureEngineer, best_params: dict,
+                 study: optuna.Study, metrics: dict, model_columns: list[str], settings: dict) -> None:
     """
     Write the model, the best parameters, every Optuna trial and the metrics to the output folder.
 
     Args:
         model (HistGradientBoostingClassifier): the final trained model.
+        features (FeatureEngineer): the fitted preparation step (holds the temperature fill value).
         best_params (dict): the best hyper-parameters found by Optuna.
         study (optuna.Study): the finished study.
         metrics (dict): everything to write to metrics.json.
@@ -351,7 +365,7 @@ def save_results(model: HistGradientBoostingClassifier, best_params: dict, study
 
     # The model is saved first, so a problem with the other files can never lose it.
     rule = {"column": STATUS_COLUMN, "failed_value": settings["failed_value"], "label": 1}
-    joblib.dump({"model": model, "features": model_columns,
+    joblib.dump({"model": model, "features": model_columns, "preparation": features,
                  "threshold": settings["threshold"], "rule": rule},
                 output_dir / "model_hist_gradient_boosting.joblib")
 
@@ -378,6 +392,13 @@ def main() -> None:
 
     best_params, study = tune(X_train, y_train, settings)
 
+    # Fill the missing temperatures. The fill value is learned from the training rows only,
+    # then the same value is used for the test rows, so the test rows never influence it.
+    features = FeatureEngineer(settings["config"])
+    X_train = features.fit_transform(X_train)
+    X_test = features.transform(X_test)
+    print(f"Missing temperatures filled with {features.temperature_fill_:.2f} (from the training rows)")
+
     print(f"Training the final model on all {len(X_train)} training rows")
     model = new_model(settings["model_settings"], **best_params).fit(X_train, y_train)
 
@@ -394,7 +415,8 @@ def main() -> None:
 
     metrics = {
         "model": "HistGradientBoostingClassifier + failed-machine rule",
-        "columns": model_columns,
+        "columns": list(X_train.columns),  # the model columns plus the flag columns added by FeatureEngineer
+        "temperature_fill": round(float(features.temperature_fill_), 4),
         "rows_used": len(X),
         "positive_rate": round(float(y.mean()), 4),
         "failed_machine_rows": int((X[STATUS_COLUMN] == settings["failed_value"]).sum()),
@@ -403,7 +425,7 @@ def main() -> None:
         "test_metrics": test_scores,
         "bias_variance": {**bias_variance, "test_recall": test_scores["recall"]},
     }
-    save_results(model, best_params, study, metrics, model_columns, settings)
+    save_results(model, features, best_params, study, metrics, list(X_train.columns), settings)
     print(f"Done. Files saved in {settings['output_dir'].resolve()}")
 
 
