@@ -1,5 +1,8 @@
 """
-Model 1: predict `maintenance_required` with a tuned gradient boosting model.
+Model 1 (no machine_id): predict `maintenance_required` with a tuned gradient boosting model.
+
+Same as machine_learning_1.py, except the model never sees machine_id.
+It learns only from the five sensors and machine_status.
 
 What the script does, in order:
   1. Load the settings from config.yaml and the clean data, in time order.
@@ -14,7 +17,7 @@ always needs maintenance, so its probability is set to 1.0.
 
 All settings are in config.yaml. Run it from the project folder:
 
-    python src/machine_learning_1/machine_learning_1.py
+    python src/machine_learning_1/machine_learning_1_no_machine_id.py
 
 To use a different config file, set the CONFIG_PATH environment variable first
 (macOS: export CONFIG_PATH=other.yaml, Windows: set CONFIG_PATH=other.yaml).
@@ -39,7 +42,7 @@ from preprocessing import FeatureEngineer  # noqa: E402
 
 # Column names written by src/preprocessing.py. They are fixed by the pipeline, not by us.
 TIME_COLUMN = "timestamp"
-MACHINE_COLUMN = "machine_id"
+MACHINE_COLUMN = "machine_id"  # only used to sort rows in time order, never given to the model
 STATUS_COLUMN = "machine_status"
 
 
@@ -96,7 +99,7 @@ def load_data(data_path: str, target: str, model_columns: list[str]) -> tuple[pd
     Args:
         data_path (str): path to the clean CSV written by src/preprocessing.py.
         target (str): name of the target column.
-        model_columns (list[str]): the columns the model learns from.
+        model_columns (list[str]): the columns the model learns from (machine_id is not one of them).
 
     Returns:
         tuple[pd.DataFrame, pd.Series]: X and y, sorted by time.
@@ -113,12 +116,10 @@ def load_data(data_path: str, target: str, model_columns: list[str]) -> tuple[pd
         ) from error
 
     # Put the rows in time order, so "the last 20%" really is the most recent data.
+    # machine_id is only a tiebreaker here (same timestamp), so the split is the same on every run.
     readings = readings.sort_values([TIME_COLUMN, MACHINE_COLUMN]).reset_index(drop=True)
 
-    # Treat the machine number as a name (category), not as a size.
-    readings[MACHINE_COLUMN] = pd.Categorical(readings[MACHINE_COLUMN])
-
-    X = readings[model_columns]
+    X = readings[model_columns]  # machine_id is left out on purpose
     y = readings[target].astype(int)
     print(f"Loaded {len(X)} rows. {100 * y.mean():.1f}% need maintenance.")
     return X, y
@@ -350,13 +351,14 @@ def save_results(model: HistGradientBoostingClassifier, features: FeatureEnginee
                  study: optuna.Study, metrics: dict, model_columns: list[str], settings: dict) -> None:
     """
     Write the model, the best parameters, every Optuna trial and the metrics to the output folder.
+    Files get a "_no_machine_id" ending, so they never overwrite the results of the original script.
 
     Args:
         model (HistGradientBoostingClassifier): the final trained model.
         features (FeatureEngineer): the fitted preparation step (holds the temperature fill value).
         best_params (dict): the best hyper-parameters found by Optuna.
         study (optuna.Study): the finished study.
-        metrics (dict): everything to write to metrics.json.
+        metrics (dict): everything to write to the metrics file.
         model_columns (list[str]): the columns the model expects, saved so it can be reused later.
         settings (dict): the dictionary returned by load_settings.
     """
@@ -367,12 +369,12 @@ def save_results(model: HistGradientBoostingClassifier, features: FeatureEnginee
     rule = {"column": STATUS_COLUMN, "failed_value": settings["failed_value"], "label": 1}
     joblib.dump({"model": model, "features": model_columns, "preparation": features,
                  "threshold": settings["threshold"], "rule": rule},
-                output_dir / "model_hist_gradient_boosting.joblib")
+                output_dir / "model_hist_gradient_boosting_no_machine_id.joblib")
 
     params_with_threshold = {**best_params, "threshold": settings["threshold"]}
-    (output_dir / "best_params.json").write_text(json.dumps(params_with_threshold, indent=2))
-    study.trials_dataframe().to_csv(output_dir / "optuna_trials.csv", index=False)
-    (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    (output_dir / "best_params_no_machine_id.json").write_text(json.dumps(params_with_threshold, indent=2))
+    study.trials_dataframe().to_csv(output_dir / "optuna_trials_no_machine_id.csv", index=False)
+    (output_dir / "metrics_no_machine_id.json").write_text(json.dumps(metrics, indent=2))
 
 
 # ----------------------------------------------------------------------------
@@ -382,7 +384,9 @@ def main() -> None:
     """Run the full pipeline: load, split, tune, train, test, check and save."""
     # The config path can be changed with the CONFIG_PATH environment variable.
     settings = load_settings(os.environ.get("CONFIG_PATH", "config.yaml"))
-    model_columns = [MACHINE_COLUMN] + settings["sensors"] + [STATUS_COLUMN]
+
+    # The model learns from the five sensors and machine_status only. No machine_id.
+    model_columns = settings["sensors"] + [STATUS_COLUMN]
 
     X, y = load_data(settings["data_path"], settings["target"], model_columns)
 
@@ -414,7 +418,7 @@ def main() -> None:
           f"-> {bias_variance['verdict']}")
 
     metrics = {
-        "model": "HistGradientBoostingClassifier + failed-machine rule",
+        "model": "HistGradientBoostingClassifier + failed-machine rule (no machine_id)",
         "columns": list(X_train.columns),  # the model columns plus the flag columns added by FeatureEngineer
         "temperature_fill": round(float(features.temperature_fill_), 4),
         "rows_used": len(X),
