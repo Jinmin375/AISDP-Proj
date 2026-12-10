@@ -79,7 +79,7 @@ hist_gradient_boosting:
     failure_window: 10
 
   rule:
-    tree_on_failed: false     # false = model learns from non-failed rows only
+    tree_on_failed: true     # false = model learns from non-failed rows only
                               # true  = model also trains on the failed rows
 
   feature_importance:
