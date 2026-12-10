@@ -1,68 +1,35 @@
 {
-  "best_params": {
+  "tree_on_failed": true,
+  "best_settings": {
     "class_weight": null,
-    "criterion": "entropy",
-    "max_depth": 5,
+    "criterion": "gini",
+    "max_depth": 6,
     "min_samples_leaf": 1
   },
-  "cv_score": 0.8509,
-  "combinations_tried": 12,
-  "test_metrics": {
-    "recall": 0.7516,
+  "test": {
+    "recall": 0.8694,
     "precision": 1.0,
-    "f1": 0.8582,
-    "true_negatives": 16061,
-    "false_positives": 0,
-    "false_negatives": 479,
-    "true_positives": 1449,
-    "pr_auc": 0.815
+    "f1": 0.9301,
+    "pr_auc": 0.9229,
+    "caught": 3461,
+    "missed": 520,
+    "false_alarms": 0,
+    "correct_no": 16019
   },
-  "repeated_cv": {
-    "recall": {
-      "mean": 0.7426,
-      "std": 0.009
-    },
-    "precision": {
-      "mean": 0.9997,
-      "std": 0.0005
-    },
-    "f1": {
-      "mean": 0.8521,
-      "std": 0.006
-    }
+  "overfitting_check": {
+    "train_recall": 0.8754,
+    "cv_recall": 0.8756,
+    "verdict": "good fit: training and cross-validation recall are close and high enough"
   },
   "feature_importance": {
-    "tree_importance": {
-      "temperature": 0.6582,
-      "vibration": 0.3108,
-      "temp_missing": 0.0298,
-      "humidity": 0.0006,
-      "energy_consumption": 0.0005,
-      "pressure": 0.0,
-      "temp_over_90": 0.0,
-      "vibration_over_80": 0.0
-    },
-    "permutation_importance": {
-      "temperature": {
-        "mean": 0.561,
-        "std": 0.0038
-      },
-      "vibration": {
-        "mean": 0.2178,
-        "std": 0.0019
-      },
-      "humidity": {
-        "mean": 0.0,
-        "std": 0.0
-      },
-      "pressure": {
-        "mean": 0.0,
-        "std": 0.0
-      },
-      "energy_consumption": {
-        "mean": 0.0,
-        "std": 0.0
-      }
-    }
+    "machine_status": 0.5356,
+    "temperature": 0.3312,
+    "vibration": 0.133,
+    "humidity": 0.0001,
+    "energy_consumption": 0.0,
+    "pressure": 0.0,
+    "vibration_over_80": 0.0,
+    "temp_over_90": 0.0,
+    "temp_missing": 0.0
   }
 }

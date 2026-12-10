@@ -69,11 +69,11 @@ def prepare_features(model: dict, sensors: pd.DataFrame) -> np.ndarray:
 
     """
     X = sensors.copy()
-    if model["engineer_flags"]:
-        # The flags are built BEFORE filling, so a missing temperature never counts as "too hot".
-        X["temp_missing"] = X["temperature"].isna().astype(int)
-        X["temp_over_90"] = (X["temperature"] > model["temperature_high"]).astype(int)
-        X["vibration_over_80"] = (X["vibration"] > model["vibration_high"]).astype(int)
+    # The flags are built BEFORE filling, so a missing temperature never counts as "too hot".
+    # They are always built, as in FeatureEngineer; feature_names picks the ones the tree uses.
+    X["temp_missing"] = X["temperature"].isna().astype(int)
+    X["temp_over_90"] = (X["temperature"] > model["temperature_high"]).astype(int)
+    X["vibration_over_80"] = (X["vibration"] > model["vibration_high"]).astype(int)
 
     # The fill value comes from the training rows, never from the new data.
     X["temperature"] = X["temperature"].fillna(model["temperature_fill"])
@@ -150,7 +150,13 @@ def predict(readings: pd.DataFrame, model: dict, config: dict) -> pd.DataFrame:
     sensors["vibration"] = sensors["vibration"].abs()  # negative vibration is a sign error
 
     failed_value = config["preprocessing"]["failed_status_value"]
-    if "machine_status" in readings.columns:
+    if "machine_status" in model["feature_names"]:
+        # This tree was trained with machine_status, so it learned the failure rule itself.
+        if "machine_status" not in readings.columns:
+            raise KeyError("The input needs a machine_status column: the tree was trained with it.")
+        sensors["machine_status"] = readings["machine_status"]
+        failed = pd.Series(False, index=readings.index)  # no separate rule: every row goes to the tree
+    elif "machine_status" in readings.columns:
         failed = readings["machine_status"] == failed_value
     else:
         print("Note: no machine_status column, so every reading goes through the tree.")

@@ -1,28 +1,31 @@
-|--- temperature <= 90.01
-|   |--- vibration <= 80.01
-|   |   |--- temp_missing <= 0.50
-|   |   |   |--- humidity <= 31.47
-|   |   |   |   |--- energy_consumption <= 0.99
-|   |   |   |   |   |--- class: 0
-|   |   |   |   |--- energy_consumption >  0.99
-|   |   |   |   |   |--- class: 0
-|   |   |   |--- humidity >  31.47
-|   |   |   |   |--- temperature <= 88.28
-|   |   |   |   |   |--- class: 0
-|   |   |   |   |--- temperature >  88.28
-|   |   |   |   |   |--- class: 0
-|   |   |--- temp_missing >  0.50
-|   |   |   |--- vibration <= 79.85
-|   |   |   |   |--- energy_consumption <= 4.45
-|   |   |   |   |   |--- class: 0
-|   |   |   |   |--- energy_consumption >  4.45
-|   |   |   |   |   |--- class: 0
-|   |   |   |--- vibration >  79.85
-|   |   |   |   |--- humidity <= 69.99
-|   |   |   |   |   |--- class: 1
-|   |   |   |   |--- humidity >  69.99
-|   |   |   |   |   |--- class: 0
-|   |--- vibration >  80.01
+|--- machine_status <= 1.50
+|   |--- temperature <= 90.01
+|   |   |--- vibration <= 80.01
+|   |   |   |--- temperature <= 74.95
+|   |   |   |   |--- vibration <= 79.99
+|   |   |   |   |   |--- energy_consumption <= 4.56
+|   |   |   |   |   |   |--- class: 0
+|   |   |   |   |   |--- energy_consumption >  4.56
+|   |   |   |   |   |   |--- class: 0
+|   |   |   |   |--- vibration >  79.99
+|   |   |   |   |   |--- temperature <= 73.26
+|   |   |   |   |   |   |--- class: 1
+|   |   |   |   |   |--- temperature >  73.26
+|   |   |   |   |   |   |--- class: 0
+|   |   |   |--- temperature >  74.95
+|   |   |   |   |--- temperature <= 75.04
+|   |   |   |   |   |--- vibration <= 79.92
+|   |   |   |   |   |   |--- class: 0
+|   |   |   |   |   |--- vibration >  79.92
+|   |   |   |   |   |   |--- class: 1
+|   |   |   |   |--- temperature >  75.04
+|   |   |   |   |   |--- humidity <= 30.01
+|   |   |   |   |   |   |--- class: 1
+|   |   |   |   |   |--- humidity >  30.01
+|   |   |   |   |   |   |--- class: 0
+|   |   |--- vibration >  80.01
+|   |   |   |--- class: 1
+|   |--- temperature >  90.01
 |   |   |--- class: 1
-|--- temperature >  90.01
+|--- machine_status >  1.50
 |   |--- class: 1

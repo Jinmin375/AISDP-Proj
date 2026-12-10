@@ -47,10 +47,19 @@ evaluation:
 # `data` and `preprocessing` sections above, so nothing about them is repeated here.
 # ---------------------------------------------------------------------------
 decision_tree:
-  test_size: 0.2            # share of rows held out for the final test
+  test_size: 0.2            # LAST 20% of the timeline is the test set (split by time)
   random_state: 42          # fixed so every run gives the same result
-  cv_folds: 5               # cross-validation folds used while tuning
-  param_grid:               # every combination below is tried; the best F1 wins
+  cv_folds: 5               # time-ordered cross-validation folds used while tuning
+  tree_on_failed: true      # false = train on the 5 sensors only; machines already in failure are left
+                            #         out and a rule answers for them (honest sensors-only score)
+                            # true  = keep them and add machine_status, so the tree learns the rule too
+  objective:                # tuning score = recall, minus a penalty if precision falls below min_precision
+    min_precision: 0.90
+    penalty_weight: 5.0
+  bias_variance:            # overfit check: train recall vs cross-validation recall
+    max_gap: 0.05
+    min_recall: 0.70
+  param_grid:               # every combination below is tried; the best score wins
     max_depth: [4, 5, 6]
     min_samples_leaf: [1, 5]
     criterion: [gini, entropy]

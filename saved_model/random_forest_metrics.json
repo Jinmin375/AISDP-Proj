@@ -18,30 +18,30 @@
       "std": 0.0093
     },
     "precision": {
-      "mean": 0.9999,
+      "mean": 0.9998,
       "std": 0.0003
     },
     "f1": {
-      "mean": 0.8522,
-      "std": 0.0061
+      "mean": 0.8521,
+      "std": 0.0062
     }
   },
   "importance": {
     "forest_importance": {
-      "pressure": 0.0003,
+      "temp_missing": 0.0,
+      "pressure": 0.0002,
       "energy_consumption": 0.0004,
       "humidity": 0.0007,
-      "temp_missing": 0.0059,
-      "vibration_over_80": 0.1393,
-      "vibration": 0.1428,
-      "temperature": 0.3516,
-      "temp_over_90": 0.3588
+      "vibration_over_80": 0.1151,
+      "vibration": 0.1684,
+      "temp_over_90": 0.3404,
+      "temperature": 0.3748
     },
     "permutation_importance": {
       "pressure": 0.0,
       "humidity": 0.0,
       "energy_consumption": 0.0,
-      "vibration": 0.2177,
+      "vibration": 0.2176,
       "temperature": 0.5609
     }
   }
