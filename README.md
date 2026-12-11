@@ -204,11 +204,11 @@ This was a deliberate decision, so we explain it in full.
 **How we use it: only as a rule.** We do not ask the models to find a pattern in it. We use it so the models learn one fixed rule, *a machine that has failed requires maintenance*, and so that the sensors only have to explain the remaining readings:
 - **Model 1** adds the rule after the model: any row with `machine_status == 2` gets probability 1.0.
 - **Models 2 and 3** receive `machine_status` as a column and learn the rule themselves. In the Decision Tree it is the very first split (`machine_status > 1.5` → maintenance). See `saved_model/decision_tree_rules.txt`.
-- **`predict.py`** detects whether the saved tree was trained with `machine_status`. If it was, the tree answers for every row; if not, a separate rule answers for failed machines.
 
 **It also works without it.** We did not want the results to depend on this column, so every model can be switched to a sensors-only mode:
 - In `config.yaml`, set `hist_gradient_boosting.rule.tree_on_failed: false`, `decision_tree.tree_on_failed: false` or `random_forest.forest_on_failed: false`. The failed rows are then left out of training and testing, the models see only the 5 sensors, and the rule answers for the failed machines separately.
 - `src/preprocessing.py` supports this with `split_failed_machines`, `predict_failed_rule`.
+- `src/prediction/predict.py` also supports doing predictions on data with and without the `machine_status` column.
 - This gives an honest score for what the sensors alone can do (section 9, "Sensors only").
 
 **Why report both.** With the status rule the headline recall is about 0.87 for the whole fleet. Without it, recall on working machines is about 0.74. The difference is not a model improvement: it is the failed machines being recognised by the rule. Showing both numbers keeps the claim honest.
