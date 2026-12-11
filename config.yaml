@@ -16,7 +16,7 @@ preprocessing:
   # They are handled by a simple rule and removed before training the model.
   failed_status_value: 2
 
-  # Thresholds found in the EDA (section 5 rate-by-bin charts).
+  # Thresholds found in the EDA (section 7 rate-by-bin charts).
   thresholds:
     temperature_high: 90        # deg C — above this, maintenance is always required
     vibration_high: 80          # mm/s  — above this, maintenance is always required

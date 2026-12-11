@@ -48,7 +48,7 @@ All three members reviewed and edited the shared files (`config.yaml`, `preproce
 │   ├── machine_learning_1|2|3/       # one script and one Dockerfile per model
 │   └── prediction/                   # predict.py and its Dockerfile
 ├── saved_model/             # models 2 and 3: model files, metrics, tuning tables, charts, tree rules
-├── outputs/                 # model 1: model file, metrics, Optuna trials
+├── outputs/                 # model 1: model file, metrics, Optuna trials (file names end in _no_machine_id)
 └── predictions/             # predictions.csv written by predict.py
 ```
 
@@ -69,7 +69,9 @@ The script runs these steps in order:
 3. `machine_learning_1`, `machine_learning_2` and `machine_learning_3` run one after the other. One failing model does not stop the others, and the script lists any failures at the end.
 4. `predict` scores `data/predict.csv` with the Decision Tree saved by model 3 and writes `predictions/predictions.csv`. It is skipped if model 3 failed.
 
-Results are written to `saved_model/`, `outputs/` and `predictions/` on your computer. Model 1 takes about 5 minutes (30 Optuna trials); models 2 and 3 take about 1 minute.
+Results are written to `saved_model/`, `outputs/` and `predictions/` on your computer. Model 1 takes about 5 minutes (30 Optuna trials); Model 2 (Random Forest) takes several minutes on a 2-core machine, and Model 3 (Decision Tree) takes seconds.
+
+Model 1 does not use `machine_id`, so its output files in `outputs/` end in `_no_machine_id`: `metrics_no_machine_id.json` (the Model 1 results in section 9), `best_params_no_machine_id.json`, `optuna_trials_no_machine_id.csv` and `model_hist_gradient_boosting_no_machine_id.joblib`.
 
 To run a single step:
 
@@ -201,7 +203,7 @@ This was a deliberate decision, so we explain it in full.
 
 **Why we keep it.** `machine_status` is the machine's current state. It is known at the moment of prediction (unlike `anomaly_flag`, `downtime_risk` or `failure_type`, which describe the outcome), so using it does not leak the target. It also carries a simple business truth: a machine that has failed needs maintenance.
 
-**How we use it: only as a rule.** We do not ask the models to find a pattern in it. We use it so the models learn one fixed rule, *a machine that has failed requires maintenance*, and so that the sensors only have to explain the remaining readings:
+**How we use it: as a rule.** We do not ask the models to find a pattern in it. We use it so the models learn one fixed rule, *a machine that has failed requires maintenance*, and so that the sensors only have to explain the remaining readings:
 - **Model 1** adds the rule after the model: any row with `machine_status == 2` gets probability 1.0.
 - **Models 2 and 3** receive `machine_status` as a column and learn the rule themselves. In the Decision Tree it is the very first split (`machine_status > 1.5` → maintenance). See `saved_model/decision_tree_rules.txt`.
 
@@ -220,8 +222,8 @@ All three models are tree-based because the EDA showed that the target follows s
 | | Model 1 | Model 2 | Model 3 |
 |---|---|---|---|
 | Model | HistGradientBoosting | Random Forest | Decision Tree |
-| Inputs | 5 sensors + `machine_status` (no `machine_id`) | 5 sensors + `machine_status` + 3 flags | 5 sensors + `machine_status` + 3 flags |
-| Why | Strong on tabular data, handles missing values itself, sensitive to subtle patterns | Many trees voting: more stable and less prone to overfitting than one tree | One tree: the rules are easy to read and explain |
+| Inputs | 5 sensors + `machine_status` (no `machine_id`; `machine_status` is dropped when `rule.tree_on_failed` is `false`) | 5 sensors + `machine_status` + 3 flags | 5 sensors + `machine_status` + 3 flags |
+| Why | Strong on tabular data and sensitive to subtle patterns | Many trees voting: more stable and less prone to overfitting than one tree | One tree: the rules are easy to read and explain |
 | Tuning method | Optuna, 30 trials | Random search, 15 of 324 combinations | Grid search, all 12 combinations |
 | Cross-validation | 5-fold, time-ordered | 3-fold, time-ordered | 5-fold, time-ordered |
 | Tuned settings | learning rate, iterations, leaves, depth, leaf size, L2 penalty, class weight | trees, depth, leaf size, features per split, class weight | depth (4, 5, 6), leaf size, criterion |
@@ -240,13 +242,11 @@ Held-out test set: the last 20,000 rows, 3,981 of them positive (the latest save
 
 | Model | Recall | Precision | F1 | PR-AUC | Missed | False alarms | Train vs CV recall |
 |---|---|---|---|---|---|---|---|
-| 1. HistGradientBoosting | 0.869 | 0.973 | 0.918 | 0.932 | 522 | 95 | 0.898 vs 0.876 (good fit) |
+| 1. HistGradientBoosting | 0.869 | 1.000 | 0.930 | 0.921 | 520 | 0 | 0.875 vs 0.878 (good fit) |
 | 2. Random Forest | 0.869 | 0.998 | 0.929 | not reported | 520 | 8 | 0.893 vs 0.875 (good fit) |
 | **3. Decision Tree** | **0.870** | **1.000** | **0.930** | 0.919 | **519** | **0** | 0.875 vs 0.876 (good fit) |
 
-Model 1's saved figures come from its last full run, which still included `machine_id`; the script has since been changed to leave `machine_id` out, so re-run `machine_learning_1` (Docker, about 5 minutes) to refresh them.
-
-Best settings found: Decision Tree: depth 5, gini, leaf size 1. Random Forest: 100 trees, depth 16, balanced class weight. HistGradientBoosting: learning rate 0.27, 119 iterations, 53 leaves, depth 5, balanced class weight.
+Best settings found: Decision Tree: depth 5, gini, leaf size 1. Random Forest: 100 trees, depth 16, balanced class weight. HistGradientBoosting: learning rate 0.10, 72 iterations, 19 leaves, depth 2, leaf size 938, balanced class weight.
 
 ### Results with sensors only (no `machine_status`)
 
@@ -263,7 +263,7 @@ The Random Forest with `machine_status` also scores 0.734 recall on the working 
 
 - **The three models land at almost the same recall (0.869 to 0.870)**, which points to a ceiling set by the information in the data, not by the model. The roughly 520 missed rows are mostly machines flagged only through remaining life, plus cases whose temperature reading is missing. Their other sensors look normal, so there is nothing for any model to detect.
 - The sensors-only drop from 0.87 to 0.74 recall is exactly the failed machines that the sensors cannot see, as the EDA predicted.
-- The Decision Tree has **no false alarms** in the main setup, and Model 1 raises 95 of them.
+- The Decision Tree and Model 1 both have **no false alarms** in the main setup, and the Random Forest raises 8 of them.
 - Counting the failed-machine rule, the numbers in the first table already describe the whole fleet.
 
 ### Which features matter most
@@ -275,7 +275,7 @@ The Random Forest with `machine_status` also scores 0.734 recall on the working 
 | vibration_over_80 / vibration | 0.133 / 0.000 | 0.004 / 0.182 |
 | temp_missing | 0.003 | 0.015 |
 | temp_over_90 | 0.000 | 0.101 |
-| humidity, pressure, energy_consumption | 0.000 | about 0.011 each |
+| humidity, pressure, energy_consumption | 0.000 | 0.011 to 0.013 each |
 
 The two columns use different measures, so compare the ranking, not the numbers. `machine_status`, temperature and vibration carry nearly all of the signal, which matches the EDA. A tree can split on either `vibration` or the `vibration_over_80` flag because they hold the same information, so the weight moves between them. In sensors-only mode the Decision Tree uses temperature (0.706) and vibration (0.286), and the three dead sensors get almost nothing.
 
@@ -294,7 +294,7 @@ The goal is an alert system that **minimises unscheduled downtime**.
 
 We chose the **Decision Tree (Model 3)** as our final model. The reasons:
 
-1. **Best results.** It has the highest recall (0.870), the highest precision (1.000, no false alarms) and the highest F1 (0.930) of the three on the same test rows. HistGradientBoosting has a slightly higher PR-AUC (0.932 against 0.919), but it pays for it with 95 false alarms. A false alarm costs a technician's time, and the tree has none.
+1. **Best results.** It has the highest recall (0.870) and F1 (0.930) of the three on the same test rows, and, together with HistGradientBoosting, the highest precision (1.000, no false alarms). The gaps are tiny: HistGradientBoosting is within 0.001 on recall and F1 (520 missed against 519), and it has a slightly higher PR-AUC (0.921 against 0.919). The Random Forest raises 8 false alarms. A false alarm costs a technician's time, and the tree has none.
 2. **Lowest cost.** It trains in seconds, and tuning is a 12-combination grid search. The Random Forest needs hundreds of trees and a random search, and Model 1 needs 30 Optuna trials with cross-validation (about 5 minutes). Predicting with a tree is a handful of comparisons per reading, so it needs almost no computing power or memory.
 3. **Ease of use and explanation.** The whole model is a few if/else rules (`saved_model/decision_tree_rules.txt`) that a maintenance engineer can read and check: a failed machine needs maintenance, temperature above 90 °C needs maintenance, vibration above 80 mm/s needs maintenance. These are the same rules the EDA found, so the model can be explained to the maintenance team and to management without extra tools.
 4. **Stable.** Training recall (0.875) and cross-validation recall (0.876) are almost identical, so it does not overfit. The Random Forest overfits in the sensors-only setup.
