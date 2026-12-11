@@ -42,54 +42,122 @@ from preprocessing import FeatureEngineer, clean_data, load_config, load_data, s
 
 def load_clean_data(config):
     """
-    Clean the raw CSV with the team's code and return the features X and the target y, in time order.
+    Read the raw CSV, clean it with the team's code and choose the columns the tree trains on.
 
     tree_on_failed false: machines already in failure are left out and X holds the 5 sensors only.
     tree_on_failed true:  they are kept and machine_status is added, so the tree learns the rule
                           "failed machine -> maintenance" by itself.
+
+    Args:
+        config (dict): The loaded config.yaml.
+
+    Returns:
+        tuple: X (pd.DataFrame, the feature columns) and y (pd.Series, 0/1 maintenance_required),
+            both in time order. Missing temperatures are still empty; FeatureEngineer fills them later.
     """
     df = clean_data(load_data(config["data"]["raw_path"]), config)   # every row, sorted by time
     columns = list(config["data"]["sensor_columns"])
     if config["decision_tree"]["tree_on_failed"]:
         columns.append("machine_status")
     else:
-        df, _ = split_failed_machines(df, config)
+        df, _ = split_failed_machines(df, config)   # drops the failed rows; "_" ignores the failed rows we do not need
     print(f"Using {len(df):,} rows and these columns: {columns}")
     return df[columns], df[config["data"]["target"]]
 
 
 def time_split(X, y, test_size):
-    """First (1 - test_size) of the rows train, the LAST test_size of them test. X must be in time order."""
-    cut = int(len(X) * (1 - test_size))
-    return X.iloc[:cut], X.iloc[cut:], y.iloc[:cut], y.iloc[cut:]
+    """
+    Split by time: the first rows train the model and the LAST rows test it.
+
+    A real model predicts the future, so it must be tested on readings that come after the ones it
+    learned from. A random split would let it "peek" at the future.
+
+    Args:
+        X (pd.DataFrame): Feature columns, already in time order.
+        y (pd.Series): The target, in the same order.
+        test_size (float): Share of the LAST rows kept for the test, e.g. 0.2.
+
+    Returns:
+        tuple: X_train, X_test, y_train, y_test.
+    """
+    cut = int(len(X) * (1 - test_size))   # row number where the test part starts, e.g. 80,000 of 100,000
+    return X.iloc[:cut], X.iloc[cut:], y.iloc[:cut], y.iloc[cut:]   # iloc picks rows by position
 
 
 def flagged(model, X, threshold):
-    """True for every row the tree flags as 'needs maintenance'."""
-    return model.predict_proba(X)[:, 1] >= threshold
+    """
+    Decide which rows the tree flags as "needs maintenance".
+
+    The tree gives each row a probability (the share of similar training rows that needed maintenance).
+    A row is flagged when that probability is at least the shared threshold from config.yaml.
+
+    Args:
+        model: The fitted pipeline (FeatureEngineer + tree).
+        X (pd.DataFrame): Rows to judge.
+        threshold (float): Flag a row when its probability is at least this, e.g. 0.5.
+
+    Returns:
+        np.ndarray: One True/False per row, True = needs maintenance.
+    """
+    return model.predict_proba(X)[:, 1] >= threshold   # column 1 = probability of "needs maintenance"
 
 
 def tuning_score(objective, threshold):
     """
-    The score used to pick the best tree: recall (share of real cases caught), minus a penalty
-    when precision (share of alerts that were real) falls below objective.min_precision.
+    Build the scoring function that GridSearchCV uses to pick the best tree.
+
+    The score is recall (share of real cases caught) minus a penalty when precision (share of alerts
+    that were real) falls below objective.min_precision. So the tree is rewarded for catching cases,
+    but not by raising false alarms. The penalty is 0 while precision stays high enough.
+
+    Args:
+        objective (dict): min_precision and penalty_weight, from config.yaml.
+        threshold (float): The shared decision threshold.
+
+    Returns:
+        function: score(model, X, y) that returns one number; higher is better.
     """
     def score(model, X, y):
         alert = flagged(model, X, threshold)
-        recall = recall_score(y, alert, zero_division=0)
-        precision = precision_score(y, alert, zero_division=0)
-        return recall - objective["penalty_weight"] * max(0.0, objective["min_precision"] - precision)
+        recall = recall_score(y, alert, zero_division=0)        # zero_division=0: score 0 instead of an error
+        precision = precision_score(y, alert, zero_division=0)  # when nothing is flagged
+        shortfall = max(0.0, objective["min_precision"] - precision)   # how far precision is below the floor
+        return recall - objective["penalty_weight"] * shortfall
     return score
 
 
 def recall_at(threshold):
-    """A scorer that returns recall at the shared threshold."""
+    """
+    Build a scorer that returns recall at the shared threshold (used by the overfitting check).
+
+    Args:
+        threshold (float): The shared decision threshold.
+
+    Returns:
+        function: scorer(model, X, y) that returns recall, the share of real maintenance cases caught.
+    """
     return lambda model, X, y: recall_score(y, flagged(model, X, threshold), zero_division=0)
 
 
 def check_overfitting(model, X_train, y_train, folds, limits, threshold):
-    """Train recall far above cross-validation recall = memorised the data; low on both = too simple."""
-    train_recall = recall_at(threshold)(model, X_train, y_train)
+    """
+    Compare recall on the training rows with recall in cross-validation.
+
+    Training recall far above cross-validation recall means the tree memorised the training rows
+    (overfitting). Low recall on both means it is too simple (underfitting). Close and high is a good fit.
+
+    Args:
+        model: The fitted pipeline.
+        X_train, y_train: The training rows and their target.
+        folds: The time-ordered cross-validation splitter.
+        limits (dict): max_gap (largest allowed difference) and min_recall, from config.yaml.
+        threshold (float): The shared decision threshold.
+
+    Returns:
+        dict: train_recall, cv_recall and a verdict in words. The verdict is also printed.
+    """
+    train_recall = recall_at(threshold)(model, X_train, y_train)    # recall on rows the tree learned from
+    # cross_val_score re-trains the tree on each fold and scores it on rows it did not train on
     cv_recall = cross_val_score(model, X_train, y_train, cv=folds, scoring=recall_at(threshold)).mean()
     if train_recall - cv_recall > limits["max_gap"]:
         verdict = "overfitting: training recall is much higher than cross-validation recall"
@@ -103,32 +171,51 @@ def check_overfitting(model, X_train, y_train, folds, limits, threshold):
 
 def export_pt(model, X_train, config, threshold, path):
     """
-    Save the tree as a PyTorch .pt file for predict.py.
+    Save the tree as a PyTorch .pt file, which predict.py reads.
 
     A Decision Tree has no weights. What it learns is its structure: for every node, which feature it
     splits on, the threshold, and which node to go to next. We store those arrays as tensors, together
     with what is needed to prepare new data (the temperature fill value and the flag thresholds).
+
+    Args:
+        model: The fitted pipeline (FeatureEngineer + tree).
+        X_train (pd.DataFrame): Training rows, used only to read the final column names.
+        config (dict): The loaded config.yaml (for the flag thresholds).
+        threshold (float): The shared decision threshold, stored for reference.
+        path (Path): Where to write decision_tree.pt.
+
+    Returns:
+        None. The file is written to `path`.
     """
     import torch  # only needed here, so the rest of the script runs without PyTorch
 
     features, tree = model.named_steps["features"], model.named_steps["tree"]
     limits = config["preprocessing"]["thresholds"]
     torch.save({
-        "children_left": torch.tensor(tree.tree_.children_left, dtype=torch.long),
-        "children_right": torch.tensor(tree.tree_.children_right, dtype=torch.long),
-        "feature": torch.tensor(tree.tree_.feature, dtype=torch.long),
-        "threshold": torch.tensor(tree.tree_.threshold, dtype=torch.float64),
-        "value": torch.tensor(tree.tree_.value[:, 0, :], dtype=torch.float64),
-        "classes": torch.tensor(tree.classes_, dtype=torch.long),
-        "feature_names": list(features.transform(X_train.head()).columns),
-        "temperature_fill": float(features.temperature_fill_),
-        "temperature_high": float(limits["temperature_high"]),
-        "vibration_high": float(limits["vibration_high"]),
+        # The tree is stored as parallel arrays: entry i describes node i. A node with
+        # children_left == -1 is a leaf (it gives the answer instead of asking another question).
+        "children_left": torch.tensor(tree.tree_.children_left, dtype=torch.long),    # node to go to if value <= threshold
+        "children_right": torch.tensor(tree.tree_.children_right, dtype=torch.long),  # node to go to if value > threshold
+        "feature": torch.tensor(tree.tree_.feature, dtype=torch.long),                # which column the node tests
+        "threshold": torch.tensor(tree.tree_.threshold, dtype=torch.float64),         # the value it compares against
+        "value": torch.tensor(tree.tree_.value[:, 0, :], dtype=torch.float64),        # class counts in each node
+        "classes": torch.tensor(tree.classes_, dtype=torch.long),                     # [0, 1]
+        # What predict.py needs to prepare new rows exactly as in training:
+        "feature_names": list(features.transform(X_train.head()).columns),   # column order the tree expects
+        "temperature_fill": float(features.temperature_fill_),               # value for missing temperatures
+        "temperature_high": float(limits["temperature_high"]),               # for the temp_over_90 flag
+        "vibration_high": float(limits["vibration_high"]),                   # for the vibration_over_80 flag
         "alert_threshold": float(threshold),
     }, path)
 
 
 def main():
+    """
+    Run the whole pipeline: load, split by time, tune, test once, check overfitting and save everything.
+
+    Returns:
+        None. Results are printed and the files are written to decision_tree.output_dir (config.yaml).
+    """
     config = load_config("config.yaml")
     cfg = config["decision_tree"]
     threshold = config["evaluation"]["threshold"]
@@ -142,25 +229,28 @@ def main():
     X_train, X_test, y_train, y_test = time_split(X, y, cfg["test_size"])
     print(f"Train rows: {len(X_train):,}   Test rows: {len(X_test):,}")
 
-    # 3. Tune: FeatureEngineer (fills missing temperature, adds flags) then the tree, in one pipeline
+    # 3. Tune: FeatureEngineer (fills missing temperature, adds flags) then the tree, in one pipeline.
+    #    Putting both in one Pipeline means the fill value is learned from the training rows only.
     model = Pipeline([("features", FeatureEngineer(config)),
                       ("tree", DecisionTreeClassifier(random_state=cfg["random_state"]))])
+    # "tree__max_depth" means "the max_depth setting of the step called tree"; GridSearchCV tries every combination
     grid = {f"tree__{name}": values for name, values in cfg["param_grid"].items()}
     folds = TimeSeriesSplit(n_splits=cfg["cv_folds"])   # every fold tests on rows after the ones it trained on
     search = GridSearchCV(model, grid, cv=folds, scoring=tuning_score(cfg["objective"], threshold), n_jobs=-1)
-    search.fit(X_train, y_train)
-    model = search.best_estimator_
+    search.fit(X_train, y_train)          # n_jobs=-1 above: use every CPU core
+    model = search.best_estimator_        # the best combination, re-trained on all the training rows
     best_settings = {name.replace("tree__", ""): value for name, value in search.best_params_.items()}
     print(f"Best settings: {best_settings}")
 
     # 4. Test once on rows the model has never seen
     alert = flagged(model, X_test, threshold)
+    # confusion matrix = 2x2 count table; .ravel() flattens it into: correct "no", false alarms, missed, caught
     tn, fp, fn, tp = confusion_matrix(y_test, alert, labels=[0, 1]).ravel()
     test_scores = {
-        "recall": round(recall_score(y_test, alert), 4),
-        "precision": round(precision_score(y_test, alert), 4),
-        "f1": round(f1_score(y_test, alert), 4),
-        "pr_auc": round(average_precision_score(y_test, model.predict_proba(X_test)[:, 1]), 4),
+        "recall": round(recall_score(y_test, alert), 4),        # share of real cases caught
+        "precision": round(precision_score(y_test, alert), 4),  # share of alerts that were real
+        "f1": round(f1_score(y_test, alert), 4),                # balance of the two
+        "pr_auc": round(average_precision_score(y_test, model.predict_proba(X_test)[:, 1]), 4),  # quality at every threshold
         "caught": int(tp), "missed": int(fn), "false_alarms": int(fp), "correct_no": int(tn),
     }
     print("Test results:", test_scores)
@@ -169,8 +259,9 @@ def main():
     fit_check = check_overfitting(model, X_train, y_train, folds, cfg["bias_variance"], threshold)
 
     # 6. Save: which columns the tree used most, its rules in plain text, and the results
-    names = list(model.named_steps["features"].transform(X_test.head()).columns)
+    names = list(model.named_steps["features"].transform(X_test.head()).columns)   # final columns, incl. the flags
     tree = model.named_steps["tree"]
+    # feature_importances_ = how much each column reduced the tree's uncertainty (they add up to 1)
     importance = pd.Series(tree.feature_importances_, index=names).sort_values()
     print("\nFeature importance:\n" + importance.sort_values(ascending=False).round(4).to_string())
 
@@ -179,12 +270,13 @@ def main():
     plt.tight_layout()
     fig.savefig(out / "decision_tree_feature_importance.png", dpi=130)
 
-    joblib.dump({"model": model, "threshold": threshold}, out / "decision_tree.joblib")
-    (out / "decision_tree_rules.txt").write_text(export_text(tree, feature_names=names))
+    joblib.dump({"model": model, "threshold": threshold}, out / "decision_tree.joblib")   # reload with joblib.load
+    (out / "decision_tree_rules.txt").write_text(export_text(tree, feature_names=names))  # the tree as if/else rules
     results = {"tree_on_failed": cfg["tree_on_failed"], "best_settings": best_settings,
                "test": test_scores, "overfitting_check": fit_check,
                "feature_importance": importance.sort_values(ascending=False).round(4).to_dict()}
     (out / "decision_tree_metrics.json").write_text(json.dumps(results, indent=2))
+    # One row per setting combination that was tried, best first
     tuning = pd.DataFrame(search.cv_results_["params"]).rename(columns=lambda c: c.replace("tree__", ""))
     tuning["score"] = search.cv_results_["mean_test_score"].round(4)
     tuning.sort_values("score", ascending=False).to_csv(out / "decision_tree_tuning_results.csv", index=False)
