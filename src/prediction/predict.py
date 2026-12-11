@@ -1,20 +1,19 @@
 """
-Predict maintenance for raw machine readings with the saved decision tree.
+Predict whether machines need maintenance, using the decision tree saved by machine_learning_3.
 
-For every reading:
-  * a machine that has already failed (machine_status == failed_status_value) always needs
-    maintenance, so a rule answers for it, as in training (EDA 6.4)
-  * every other reading goes through the decision tree saved by machine_learning_3
-    (decision_tree.pt), after the same preparation as in training: vibration made positive
-    (EDA 2.3) and the missing temperature filled with the value learned from the training rows
+The input is data/predict.csv: new readings with a timestamp, a machine_id and the five sensor
+columns, like the original data file but without any answer columns. For every reading this script
+prepares the sensors exactly as in training (vibration made positive, missing temperature filled with
+the value learned from the training rows), walks the saved tree (decision_tree.pt) and adds
+the column maintenance_required: 1 if the machine needs maintenance, 0 if not.
 
-The input is data/predict.csv: readings in the same format as data/clean_machine_readings.csv.
-It needs the sensor columns and machine_status. If it also has
-maintenance_required, it is left as it is. The predictions are saved to
-predictions/predictions.csv. Run it from the project folder, after machine_learning_3 has saved
-its model:
+The result is saved to predictions/predictions.csv. Run it from the project folder, after
+machine_learning_3 has saved its model:
 
     python src/prediction/predict.py
+
+If the tree was trained with machine_status, the input should have that column too (0 idle, 1 running,
+2 failed). When it is missing, every machine is treated as running (not failed) and a warning is printed.
 
 Use --input, --output and --model to read or write other files.
 """
@@ -30,6 +29,9 @@ import pandas as pd
 # preprocessing.py sits in src/, one folder above this file (in Docker it sits next to it).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from preprocessing import load_config, load_data  # noqa: E402
+
+STATUS_COLUMN = "machine_status"
+DEFAULT_STATUS = 1  # "running": used when the input has no machine_status column
 
 
 def load_model(path: str | Path) -> dict:
@@ -61,7 +63,8 @@ def prepare_features(model: dict, sensors: pd.DataFrame) -> np.ndarray:
 
     Args:
         model (dict): The exported tree from load_model.
-        sensors (pd.DataFrame): Sensor readings with a positive vibration.
+        sensors (pd.DataFrame): Sensor readings with a positive vibration (and machine_status, if the
+            tree uses it).
 
     Returns:
         np.ndarray: One row per reading, as float32.
@@ -69,7 +72,6 @@ def prepare_features(model: dict, sensors: pd.DataFrame) -> np.ndarray:
     """
     X = sensors.copy()
     # The flags are built BEFORE filling, so a missing temperature never counts as "too hot".
-    # They are always built, as in FeatureEngineer; feature_names picks the ones the tree uses.
     X["temp_missing"] = X["temperature"].isna().astype(int)
     X["temp_over_90"] = (X["temperature"] > model["temperature_high"]).astype(int)
     X["vibration_over_80"] = (X["vibration"] > model["vibration_high"]).astype(int)
@@ -105,80 +107,44 @@ def find_leaves(model: dict, data: np.ndarray) -> np.ndarray:
         node[active] = np.where(go_left, left[node[active]], right[node[active]])
 
 
-def predict_tree(model: dict, sensors: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Predict with the decision tree.
-
-    Args:
-        model (dict): The exported tree from load_model.
-        sensors (pd.DataFrame): Sensor readings with a positive vibration.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: The predicted class (0 or 1) and the share of
-            training rows in the same leaf that needed maintenance.
-
-    """
-    leaves = find_leaves(model, prepare_features(model, sensors))
-    values = np.asarray(model["value"])[leaves]
-    classes = np.asarray(model["classes"])
-
-    probabilities = values / values.sum(axis=1, keepdims=True)  # counts or shares, both work
-    return classes[values.argmax(axis=1)], probabilities[:, list(classes).index(1)]
-
-
 def predict(readings: pd.DataFrame, model: dict, config: dict) -> pd.DataFrame:
     """
-    Predict maintenance for raw readings: the failure rule first, the tree for the rest.
+    Add the maintenance prediction to every reading.
 
     Args:
-        readings (pd.DataFrame): Raw readings with the sensor columns (and machine_status).
+        readings (pd.DataFrame): New readings with the sensor columns.
         model (dict): The exported tree from load_model.
         config (dict): The loaded config.yaml.
 
     Returns:
-        pd.DataFrame: The input rows, unchanged, plus predicted_maintenance (0/1),
-            maintenance_probability and decided_by ("rule" or "tree").
+        pd.DataFrame: The input rows, unchanged, plus the target column (1 = needs maintenance).
 
     """
-    sensor_columns = config["data"]["sensor_columns"]
-    missing = [column for column in sensor_columns if column not in readings.columns]
-    if missing:
-        raise KeyError(f"The input is missing the sensor columns: {missing}")
-
-    sensors = readings[sensor_columns].copy()
+    sensors = readings[config["data"]["sensor_columns"]].copy()
     sensors["vibration"] = sensors["vibration"].abs()  # negative vibration is a sign error
 
-    failed_value = config["preprocessing"]["failed_status_value"]
-    if "machine_status" in model["feature_names"]:
-        # This tree was trained with machine_status, so it learned the failure rule itself.
-        if "machine_status" not in readings.columns:
-            raise KeyError("The input needs a machine_status column: the tree was trained with it.")
-        sensors["machine_status"] = readings["machine_status"]
-        failed = pd.Series(False, index=readings.index)  # no separate rule: every row goes to the tree
-    elif "machine_status" in readings.columns:
-        failed = readings["machine_status"] == failed_value
-    else:
-        print("Note: no machine_status column, so every reading goes through the tree.")
-        failed = pd.Series(False, index=readings.index)
+    if STATUS_COLUMN in model["feature_names"]:
+        if STATUS_COLUMN in readings.columns:
+            sensors[STATUS_COLUMN] = readings[STATUS_COLUMN].fillna(DEFAULT_STATUS)
+        else:
+            print(f"WARNING: the model uses {STATUS_COLUMN} but the input has none. "
+                  "Assuming no machine has failed, so failed machines will be missed.")
+            sensors[STATUS_COLUMN] = DEFAULT_STATUS
+
+    leaves = find_leaves(model, prepare_features(model, sensors))
+    values = np.asarray(model["value"])[leaves]  # class counts (or shares) in each row's leaf
+    probability = values[:, 1] / values.sum(axis=1)  # classes are [0, 1]
 
     result = readings.copy()
-    result["predicted_maintenance"] = 1  # the rule for failed machines: always maintenance
-    result["maintenance_probability"] = 1.0
-    result["decided_by"] = "rule"
-
-    if (~failed).any():
-        predicted, probability = predict_tree(model, sensors[~failed])
-        result.loc[~failed, "predicted_maintenance"] = predicted
-        result.loc[~failed, "maintenance_probability"] = probability
-        result.loc[~failed, "decided_by"] = "tree"
+    result[config["data"]["target"]] = (probability >= model["alert_threshold"]).astype(int)
     return result
 
 
 def main() -> None:
-    """Read the raw readings, predict, save the predictions."""
+    """Read the new readings, predict, save the predictions and print the summary."""
     parser = argparse.ArgumentParser(description="Predict maintenance with the decision tree.")
     parser.add_argument("--config", default="config.yaml", help="Path to the YAML config file.")
-    parser.add_argument("--input", default="data/predict.csv", help="Raw readings CSV.")
+    parser.add_argument("--input", default="data/predict.csv", help="New readings CSV.")
     parser.add_argument("--model", help="decision_tree.pt (default: in decision_tree.output_dir).")
     parser.add_argument("--output", default="predictions/predictions.csv", help="Predictions CSV.")
     args = parser.parse_args()
