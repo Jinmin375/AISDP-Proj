@@ -87,6 +87,7 @@ def load_settings(config_path: str) -> dict:
         "n_trials": model_config["optuna"]["n_trials"],
         "cv_folds": model_config["optuna"]["cv_folds"],
         "seed": model_config["optuna"]["seed"],
+        "search_space": model_config["optuna"]["search_space"],        # which values Optuna may try
         "min_precision": model_config["optuna"]["objective"]["min_precision"],
         "penalty_weight": model_config["optuna"]["objective"]["penalty_weight"],
         "max_gap": model_config["bias_variance"]["max_gap"],
@@ -214,6 +215,31 @@ def precision_and_recall(y_true: pd.Series, probability: np.ndarray,
 # ----------------------------------------------------------------------------
 # Step 2: tune with Optuna
 # ----------------------------------------------------------------------------
+def suggest_value(trial: optuna.Trial, name: str, space: dict):
+    """
+    Ask Optuna for one value of one hyper-parameter, using its search space from config.yaml.
+
+    Args:
+        trial (optuna.Trial): the current Optuna trial.
+        name (str): the hyper-parameter name, e.g. "learning_rate".
+        space (dict): its search space: type (float, int or categorical) plus low/high/log or choices.
+
+    Returns:
+        The value Optuna picked for this trial.
+
+    Raises:
+        ValueError: if the type is not float, int or categorical.
+    """
+    kind = space["type"]
+    if kind == "float":
+        return trial.suggest_float(name, space["low"], space["high"], log=space.get("log", False))
+    if kind == "int":
+        return trial.suggest_int(name, space["low"], space["high"], log=space.get("log", False))
+    if kind == "categorical":
+        return trial.suggest_categorical(name, space["choices"])
+    raise ValueError(f"search_space.{name}: unknown type '{kind}' (use float, int or categorical)")
+
+
 def score_trial(trial: optuna.Trial, X_train: pd.DataFrame, y_train: pd.Series,
                 settings: dict) -> float:
     """
@@ -233,15 +259,8 @@ def score_trial(trial: optuna.Trial, X_train: pd.DataFrame, y_train: pd.Series,
         float: the score of this trial.
     """
     # The values Optuna tries in this trial.
-    params = {
-        "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.3, log=True),
-        "max_iter": trial.suggest_int("max_iter", 100, 300),
-        "max_leaf_nodes": trial.suggest_int("max_leaf_nodes", 8, 64),
-        "max_depth": trial.suggest_int("max_depth", 2, 10),
-        "min_samples_leaf": trial.suggest_int("min_samples_leaf", 10, 200),
-        "l2_regularization": trial.suggest_float("l2_regularization", 1e-6, 10.0, log=True),
-        "class_weight": trial.suggest_categorical("class_weight", [None, "balanced"]),
-    }
+    params = {name: suggest_value(trial, name, space)
+              for name, space in settings["search_space"].items()}
 
     # Time-ordered cross-validation: each fold trains on earlier rows and predicts later rows.
     # The first block of the timeline is only ever used for training, so it is not scored
