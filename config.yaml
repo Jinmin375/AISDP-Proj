@@ -15,22 +15,11 @@ preprocessing:
   # Machines already in failure (machine_status == 2) always need maintenance.
   # They are handled by a simple rule and removed before training the model.
   failed_status_value: 2
-  remove_failed_machines: true
-  
-  # Columns that leak the target (see EDA section 6) or carry no signal (EDA section 7).
-  drop_columns:
-    - timestamp
-    - machine_id
-    - failure_type
-    - downtime_risk
-    - anomaly_flag
 
   # Thresholds found in the EDA (section 5 rate-by-bin charts).
   thresholds:
     temperature_high: 90        # deg C — above this, maintenance is always required
     vibration_high: 80          # mm/s  — above this, maintenance is always required
-    rul_critical: 20            # hours — below this, maintenance is always required
-    rul_warning: 50             # hours — anomalies only happen below this
 
   # Strategy used to fill missing temperature values ("median" or "mean").
   impute_strategy: mean
@@ -70,46 +59,24 @@ decision_tree:
 hist_gradient_boosting:
   split:
     test_size: 0.2            # LAST 20% of the timeline is the test set (split by time)
-    random_state: 42          # only used by the importance check
-
-  features:                   # built from each machine's own past readings only
-    use_machine_id: true
-    time_series: true         # hour, day of week, previous reading, rolling mean, recent failures
-    lag_window: 5
-    failure_window: 10
 
   rule:
-    tree_on_failed: true     # false = model learns from non-failed rows only
-                              # true  = model also trains on the failed rows
-
-  feature_importance:
-    apply_filter: false       # true = drop columns below min_importance
-    scoring: average_precision
-    validation_size: 0.25
-    n_repeats: 10
-    min_importance: 0.01
+    tree_on_failed: true      # false = 5 sensors only; machines already in failure are left out of training
+                              #         AND testing (honest sensors-only score, lower recall)
+                              # true  = keep them, add machine_status, and force their probability to 1.0
 
   model:                      # fixed settings passed to HistGradientBoostingClassifier
     early_stopping: false
     random_state: 42
-    categorical_features: from_dtype   # machine_id is read as a category
+    categorical_features: from_dtype
 
   optuna:
     n_trials: 30
-    timeout_seconds: null
     cv_folds: 5               # time-ordered folds
     seed: 42
     objective:
       min_precision: 0.90
       penalty_weight: 5.0
-    search_space:
-      learning_rate: {low: 0.02, high: 0.3, log: true}
-      max_iter: {low: 100, high: 300}
-      max_leaf_nodes: {low: 8, high: 64}
-      max_depth: {low: 2, high: 10}
-      min_samples_leaf: {low: 10, high: 200}
-      l2_regularization: {low: 0.000001, high: 10.0, log: true}
-      class_weight: [null, balanced]
 
   bias_variance:
     max_gap: 0.05
@@ -117,7 +84,6 @@ hist_gradient_boosting:
 
   output:
     output_dir: outputs
-    figure_dpi: 130
 # ---------------------------------------------------------------------------
 # Random Forest model - used by src/machine_learning_2/machine_learning_2.py
 # Cleaning, the temperature fill and the flags come from the shared sections above.

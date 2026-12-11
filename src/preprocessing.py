@@ -15,15 +15,15 @@ Every step here comes from a finding in eda.ipynb:
 The cleaned CSV keeps EVERY row and holds only these columns:
     timestamp, machine_id, the 5 sensors, machine_status, maintenance_required (target)
 
-Model 1 trains on this whole table (time series, machine ids and failed machines included).
-Models 2 and 3 use the 5 sensors only; sensor_table() gives them that view.
+Models 1, 2 and 3 pick their columns from this table and use split_failed_machines() to leave
+failed machines out when their *_on_failed setting is false.
 
 Typical use inside the pipeline:
 
     config = load_config("config.yaml")
     df = load_data(config["data"]["raw_path"])
     df = clean_data(df, config)             # all rows; time, machine, 5 sensors, machine_status, target
-    df = sensor_table(df, config)           # models 2 and 3: failed rows out, 5 sensors + target
+    df, failed = split_failed_machines(df, config)   # optional: failed machines out (rule answers for them)
 
     target = config["data"]["target"]
     X, y = df.drop(columns=target), df[target]
@@ -107,24 +107,6 @@ def split_failed_machines(df: pd.DataFrame, config: dict) -> tuple[pd.DataFrame,
     """
     is_failed = df["machine_status"] == config["preprocessing"]["failed_status_value"]
     return df.loc[~is_failed].reset_index(drop=True), df.loc[is_failed].reset_index(drop=True)
-
-
-def sensor_table(df: pd.DataFrame, config: dict) -> pd.DataFrame:
-    """
-    The view used by models 2 and 3: the 5 sensors and the target, without failed machines.
-
-    Args:
-        df (pd.DataFrame): The output of clean_data.
-        config (dict): The loaded config.yaml.
-
-    Returns:
-        pd.DataFrame: The sensor columns plus the target. Rows of machines already in failure are
-            removed when preprocessing.remove_failed_machines is true.
-
-    """
-    if config["preprocessing"]["remove_failed_machines"]:
-        df, _ = split_failed_machines(df, config)
-    return df[config["data"]["sensor_columns"] + [config["data"]["target"]]].reset_index(drop=True)
 
 
 def predict_failed_rule(failed_df: pd.DataFrame) -> pd.Series:
