@@ -20,7 +20,7 @@ hist_gradient_boosting.rule.tree_on_failed in config.yaml decides how they are h
 
 All settings are in config.yaml. Run it from the project folder:
 
-    python src/machine_learning_1/machine_learning_1_no_machine_id.py
+    python src/machine_learning_1/machine_learning_1.py
 
 To use a different config file, set the CONFIG_PATH environment variable first
 (macOS: export CONFIG_PATH=other.yaml, Windows: set CONFIG_PATH=other.yaml).
